@@ -5,13 +5,21 @@ import (
 	"math"
 )
 
+// generationState is the per-generation working state (scratch buffers and
+// KV cache) owned by a model backend.
+type generationState interface {
+	close() error
+}
+
 // causalModel is the architecture-independent interface used by generation.
 type causalModel interface {
-	newRunState(cacheLen int) *runState
-	forwardToken(tokenID, pos int, st *runState)
-	logits(st *runState, out []float32)
+	newRunState(cacheLen int) (generationState, error)
+	forwardToken(tokenID, pos int, st generationState) error
+	forwardTokens(tokens []int, startPos int, st generationState) error
+	logits(st generationState, out []float32) error
 	vocabSize() int
 	maxPosition() int
+	close() error
 }
 
 // runState holds the per-generation scratch buffers and the KV cache. The KV
@@ -33,6 +41,8 @@ type runState struct {
 	kCache [][]float32 // per layer: [cacheLen * kvDim]
 	vCache [][]float32
 	scores []float32 // attention scores scratch: [cacheLen]
+
+	prefill *cpuPrefillBuffers // lazily allocated batched prefill scratch
 }
 
 func newBaseRunState(cacheLen, hidden, inter, qDim, kvDim, layers int) *runState {
@@ -66,10 +76,12 @@ func newBaseRunState(cacheLen, hidden, inter, qDim, kvDim, layers int) *runState
 	return st
 }
 
+func (st *runState) close() error { return nil }
+
 // ensureKV makes sure the KV cache can store the token at position pos.
-func (st *runState) ensureKV(pos int) {
+func (st *runState) ensureKV(pos int) error {
 	if pos < st.cacheLen {
-		return
+		return nil
 	}
 	newCap := st.cacheLen * 2
 	for newCap <= pos {
@@ -90,6 +102,7 @@ func (st *runState) ensureKV(pos int) {
 	copy(ns, st.scores)
 	st.scores = ns
 	st.cacheLen = newCap
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -301,12 +314,97 @@ func newDenseModel(cfg *modelConfig, ws *weightStore) (*denseModel, error) {
 func (m *denseModel) vocabSize() int   { return m.vocab }
 func (m *denseModel) maxPosition() int { return m.maxPos }
 
-func (m *denseModel) newRunState(cacheLen int) *runState {
-	return newBaseRunState(cacheLen, m.hidden, m.inter, m.qDim, m.kvDim, len(m.layers))
+func (m *denseModel) newRunState(cacheLen int) (generationState, error) {
+	return newBaseRunState(cacheLen, m.hidden, m.inter, m.qDim, m.kvDim, len(m.layers)), nil
 }
 
-func (m *denseModel) forwardToken(tokenID, pos int, st *runState) {
-	st.ensureKV(pos)
+func (m *denseModel) forwardToken(tokenID, pos int, st generationState) error {
+	s := st.(*runState)
+	if err := s.ensureKV(pos); err != nil {
+		return err
+	}
+	m.forwardTokenCPU(tokenID, pos, s)
+	return nil
+}
+
+func (m *denseModel) forwardTokens(tokens []int, startPos int, st generationState) error {
+	s := st.(*runState)
+	if len(tokens) == 1 {
+		return m.forwardToken(tokens[0], startPos, st)
+	}
+	for off := 0; off < len(tokens); off += cpuPrefillChunk {
+		end := off + cpuPrefillChunk
+		if end > len(tokens) {
+			end = len(tokens)
+		}
+		if err := m.prefillChunkCPU(tokens[off:end], startPos+off, s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// prefillChunkCPU processes up to cpuPrefillChunk prompt tokens together,
+// reusing each weight row across all tokens in the chunk.
+func (m *denseModel) prefillChunkCPU(tokens []int, startPos int, st *runState) error {
+	C := len(tokens)
+	if C == 0 {
+		return nil
+	}
+	if err := st.ensureKV(startPos + C - 1); err != nil {
+		return err
+	}
+	p := st.ensurePrefill(m.hidden, m.inter, m.qDim, m.kvDim)
+	hC := m.hidden * C
+	qC := m.qDim * C
+	interC := m.inter * C
+	kvC := m.kvDim * C
+	for c, tok := range tokens {
+		m.embed.copyRowTo(tok, p.x[c*m.hidden:(c+1)*m.hidden], m.embedScale)
+	}
+	for li := range m.layers {
+		l := &m.layers[li]
+		rmsNormRows(p.x[:hC], l.inputNorm, p.xn[:hC], C, m.hidden, m.normEps, false)
+		matmulCPU(l.qW, p.xn[:hC], l.qB, p.q[:qC], m.qDim, m.hidden, C)
+		if m.qkNorm {
+			rmsNormHeadsRows(p.q[:qC], l.qNorm, m.numHeads, m.headDim, C, m.normEps, false)
+		}
+		for c := 0; c < C; c++ {
+			applyRoPEHeads(p.q[c*m.qDim:(c+1)*m.qDim], m.numHeads, m.headDim, m.ropeDim, startPos+c, m.ropeInv, m.ropeAttnScale)
+		}
+		matmulCPU(l.kW, p.xn[:hC], l.kB, p.kTmp[:kvC], m.kvDim, m.hidden, C)
+		if m.qkNorm {
+			rmsNormHeadsRows(p.kTmp[:kvC], l.kNorm, m.numKV, m.headDim, C, m.normEps, false)
+		}
+		for c := 0; c < C; c++ {
+			applyRoPEHeads(p.kTmp[c*m.kvDim:(c+1)*m.kvDim], m.numKV, m.headDim, m.ropeDim, startPos+c, m.ropeInv, m.ropeAttnScale)
+		}
+		matmulCPU(l.vW, p.xn[:hC], l.vB, p.vTmp[:kvC], m.kvDim, m.hidden, C)
+		for c := 0; c < C; c++ {
+			copy(st.kCache[li][(startPos+c)*m.kvDim:(startPos+c+1)*m.kvDim], p.kTmp[c*m.kvDim:(c+1)*m.kvDim])
+			copy(st.vCache[li][(startPos+c)*m.kvDim:(startPos+c+1)*m.kvDim], p.vTmp[c*m.kvDim:(c+1)*m.kvDim])
+		}
+		window := 0
+		if l.isSliding {
+			window = l.window
+		}
+		attentionChunkCPU(p.q[:qC], p.attn[:qC], st.kCache[li], st.vCache[li], m.numHeads, m.numKV, m.headDim, startPos, C, window, m.attnScale, 0, st.scores)
+		matmulCPU(l.oW, p.attn[:qC], nil, p.tmp[:hC], m.hidden, m.qDim, C)
+		addInPlace(p.x[:hC], p.tmp[:hC])
+		rmsNormRows(p.x[:hC], l.postAttnNorm, p.xn[:hC], C, m.hidden, m.normEps, false)
+		matmulCPU(l.gateW, p.xn[:hC], nil, p.gate[:interC], m.inter, m.hidden, C)
+		matmulCPU(l.upW, p.xn[:hC], nil, p.up[:interC], m.inter, m.hidden, C)
+		applyActivation(p.gate[:interC], m.act)
+		mulInPlace(p.gate[:interC], p.gate[:interC], p.up[:interC])
+		matmulCPU(l.downW, p.gate[:interC], nil, p.tmp[:hC], m.hidden, m.inter, C)
+		addInPlace(p.x[:hC], p.tmp[:hC])
+	}
+	rmsNormRows(p.x[:hC], m.norm, p.x[:hC], C, m.hidden, m.normEps, false)
+	copy(st.x, p.x[(C-1)*m.hidden:C*m.hidden])
+	return nil
+}
+
+func (m *denseModel) forwardTokenCPU(tokenID, pos int, st *runState) {
 	m.embed.copyRowTo(tokenID, st.x, m.embedScale)
 	for li := range m.layers {
 		l := &m.layers[li]
@@ -353,7 +451,14 @@ func (m *denseModel) forwardToken(tokenID, pos int, st *runState) {
 	rmsNorm(st.x, m.norm, st.x, m.normEps, false)
 }
 
-func (m *denseModel) logits(st *runState, out []float32) {
+func (m *denseModel) logits(st generationState, out []float32) error {
+	m.logitsCPU(st.(*runState), out)
+	return nil
+}
+
+func (m *denseModel) close() error { return nil }
+
+func (m *denseModel) logitsCPU(st *runState, out []float32) {
 	if m.lmHead != nil {
 		m.lmHead.matvec(st.x, out)
 	} else {

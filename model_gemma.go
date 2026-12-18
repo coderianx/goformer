@@ -197,12 +197,112 @@ func newGemmaModel(cfg *modelConfig, ws *weightStore) (*gemmaModel, error) {
 func (m *gemmaModel) vocabSize() int   { return m.vocab }
 func (m *gemmaModel) maxPosition() int { return m.maxPos }
 
-func (m *gemmaModel) newRunState(cacheLen int) *runState {
-	return newBaseRunState(cacheLen, m.hidden, m.inter, m.qDim, m.kvDim, len(m.layers))
+func (m *gemmaModel) newRunState(cacheLen int) (generationState, error) {
+	return newBaseRunState(cacheLen, m.hidden, m.inter, m.qDim, m.kvDim, len(m.layers)), nil
 }
 
-func (m *gemmaModel) forwardToken(tokenID, pos int, st *runState) {
-	st.ensureKV(pos)
+func (m *gemmaModel) forwardToken(tokenID, pos int, st generationState) error {
+	s := st.(*runState)
+	if err := s.ensureKV(pos); err != nil {
+		return err
+	}
+	m.forwardTokenCPU(tokenID, pos, s)
+	return nil
+}
+
+func (m *gemmaModel) forwardTokens(tokens []int, startPos int, st generationState) error {
+	s := st.(*runState)
+	if len(tokens) == 1 {
+		return m.forwardToken(tokens[0], startPos, st)
+	}
+	for off := 0; off < len(tokens); off += cpuPrefillChunk {
+		end := off + cpuPrefillChunk
+		if end > len(tokens) {
+			end = len(tokens)
+		}
+		if err := m.prefillChunkCPU(tokens[off:end], startPos+off, s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// prefillChunkCPU processes up to cpuPrefillChunk prompt tokens together for
+// Gemma 2/3, reusing each weight row across all tokens in the chunk.
+func (m *gemmaModel) prefillChunkCPU(tokens []int, startPos int, st *runState) error {
+	C := len(tokens)
+	if C == 0 {
+		return nil
+	}
+	if err := st.ensureKV(startPos + C - 1); err != nil {
+		return err
+	}
+	p := st.ensurePrefill(m.hidden, m.inter, m.qDim, m.kvDim)
+	hC := m.hidden * C
+	qC := m.qDim * C
+	interC := m.inter * C
+	kvC := m.kvDim * C
+	for c, tok := range tokens {
+		m.embed.copyRowTo(tok, p.x[c*m.hidden:(c+1)*m.hidden], m.embedScale)
+	}
+	for li := range m.layers {
+		l := &m.layers[li]
+		inv, ropeScale := m.globalInv, m.globalRopeScale
+		if l.useLocalRope {
+			inv, ropeScale = m.localInv, m.localRopeScale
+		}
+		// Attention block.
+		copy(p.residual[:hC], p.x[:hC])
+		rmsNormRows(p.x[:hC], l.inputNorm, p.xn[:hC], C, m.hidden, m.normEps, true)
+		matmulCPU(l.qW, p.xn[:hC], nil, p.q[:qC], m.qDim, m.hidden, C)
+		if m.isGemma3 {
+			rmsNormHeadsRows(p.q[:qC], l.qNorm, m.numHeads, m.headDim, C, m.normEps, true)
+		}
+		for c := 0; c < C; c++ {
+			applyRoPEHeads(p.q[c*m.qDim:(c+1)*m.qDim], m.numHeads, m.headDim, m.ropeDim, startPos+c, inv, ropeScale)
+		}
+		matmulCPU(l.kW, p.xn[:hC], nil, p.kTmp[:kvC], m.kvDim, m.hidden, C)
+		if m.isGemma3 {
+			rmsNormHeadsRows(p.kTmp[:kvC], l.kNorm, m.numKV, m.headDim, C, m.normEps, true)
+		}
+		for c := 0; c < C; c++ {
+			applyRoPEHeads(p.kTmp[c*m.kvDim:(c+1)*m.kvDim], m.numKV, m.headDim, m.ropeDim, startPos+c, inv, ropeScale)
+		}
+		matmulCPU(l.vW, p.xn[:hC], nil, p.vTmp[:kvC], m.kvDim, m.hidden, C)
+		for c := 0; c < C; c++ {
+			copy(st.kCache[li][(startPos+c)*m.kvDim:(startPos+c+1)*m.kvDim], p.kTmp[c*m.kvDim:(c+1)*m.kvDim])
+			copy(st.vCache[li][(startPos+c)*m.kvDim:(startPos+c+1)*m.kvDim], p.vTmp[c*m.kvDim:(c+1)*m.kvDim])
+		}
+		window := 0
+		if l.isSliding {
+			window = l.window
+		}
+		attentionChunkCPU(p.q[:qC], p.attn[:qC], st.kCache[li], st.vCache[li], m.numHeads, m.numKV, m.headDim, startPos, C, window, m.attnScale, m.attnSoftcap, st.scores)
+		matmulCPU(l.oW, p.attn[:qC], nil, p.tmp[:hC], m.hidden, m.qDim, C)
+		rmsNormRows(p.tmp[:hC], l.postAttnNorm, p.tmp[:hC], C, m.hidden, m.normEps, true)
+		copy(p.x[:hC], p.residual[:hC])
+		addInPlace(p.x[:hC], p.tmp[:hC])
+
+		// MLP block.
+		copy(p.residual[:hC], p.x[:hC])
+		rmsNormRows(p.x[:hC], l.preFFNorm, p.xn[:hC], C, m.hidden, m.normEps, true)
+		matmulCPU(l.gateW, p.xn[:hC], nil, p.gate[:interC], m.inter, m.hidden, C)
+		matmulCPU(l.upW, p.xn[:hC], nil, p.up[:interC], m.inter, m.hidden, C)
+		applyActivation(p.gate[:interC], m.act)
+		mulInPlace(p.gate[:interC], p.gate[:interC], p.up[:interC])
+		matmulCPU(l.downW, p.gate[:interC], nil, p.tmp[:hC], m.hidden, m.inter, C)
+		rmsNormRows(p.tmp[:hC], l.postFFNorm, p.tmp[:hC], C, m.hidden, m.normEps, true)
+		copy(p.x[:hC], p.residual[:hC])
+		addInPlace(p.x[:hC], p.tmp[:hC])
+	}
+	rmsNormRows(p.x[:hC], m.norm, p.x[:hC], C, m.hidden, m.normEps, true)
+	copy(st.x, p.x[(C-1)*m.hidden:C*m.hidden])
+	return nil
+}
+
+func (m *gemmaModel) close() error { return nil }
+
+func (m *gemmaModel) forwardTokenCPU(tokenID, pos int, st *runState) {
 	m.embed.copyRowTo(tokenID, st.x, m.embedScale)
 	for li := range m.layers {
 		l := &m.layers[li]
@@ -257,7 +357,12 @@ func (m *gemmaModel) forwardToken(tokenID, pos int, st *runState) {
 	rmsNorm(st.x, m.norm, st.x, m.normEps, true)
 }
 
-func (m *gemmaModel) logits(st *runState, out []float32) {
+func (m *gemmaModel) logits(st generationState, out []float32) error {
+	m.logitsCPU(st.(*runState), out)
+	return nil
+}
+
+func (m *gemmaModel) logitsCPU(st *runState, out []float32) {
 	if m.lmHead != nil {
 		m.lmHead.matvec(st.x, out)
 	} else {

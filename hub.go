@@ -26,6 +26,7 @@ type loadConfig struct {
 	token     string
 	endpoint  string
 	localOnly bool
+	device    string
 	progress  func(file string, downloaded, total int64)
 	progressM sync.Mutex
 	client    *http.Client
@@ -34,6 +35,7 @@ type loadConfig struct {
 func defaultLoadConfig() *loadConfig {
 	return &loadConfig{
 		revision: "main",
+		device:   "cpu",
 		endpoint: firstNonEmpty(os.Getenv("HF_ENDPOINT"), "https://huggingface.co"),
 		token:    firstNonEmpty(os.Getenv("HF_TOKEN"), os.Getenv("HUGGING_FACE_HUB_TOKEN")),
 		client: &http.Client{

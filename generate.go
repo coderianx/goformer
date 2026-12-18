@@ -169,12 +169,18 @@ func (m *CausalLM) generate(inputIDs []int, params *generateParams) ([]int, erro
 		s.repetitionPenalty = 1
 	}
 
-	st := m.model.newRunState(len(inputIDs) + newTokens)
-	for pos, id := range inputIDs {
-		m.model.forwardToken(id, pos, st)
+	st, err := m.model.newRunState(len(inputIDs) + newTokens)
+	if err != nil {
+		return nil, err
+	}
+	defer st.close()
+	if err := m.model.forwardTokens(inputIDs, 0, st); err != nil {
+		return nil, err
 	}
 	logits := make([]float32, vocab)
-	m.model.logits(st, logits)
+	if err := m.model.logits(st, logits); err != nil {
+		return nil, err
+	}
 
 	out := make([]int, len(inputIDs), len(inputIDs)+newTokens)
 	copy(out, inputIDs)
@@ -225,9 +231,13 @@ func (m *CausalLM) generate(inputIDs []int, params *generateParams) ([]int, erro
 		if i == newTokens-1 {
 			break
 		}
-		m.model.forwardToken(tok, pos, st)
+		if err := m.model.forwardToken(tok, pos, st); err != nil {
+			return nil, err
+		}
 		pos++
-		m.model.logits(st, logits)
+		if err := m.model.logits(st, logits); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }

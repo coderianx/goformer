@@ -275,6 +275,7 @@ type CausalLM struct {
 	cfg     *modelConfig
 	gen     genDefaults
 	weights *weightStore
+	device  string
 }
 
 // LoadModel loads a causal language model by Hugging Face model ID, or from a
@@ -286,6 +287,10 @@ func LoadModel(modelID string, opts ...LoadOption) (*CausalLM, error) {
 		if o != nil {
 			o(lc)
 		}
+	}
+	devSpec, err := parseDeviceSpec(lc.device)
+	if err != nil {
+		return nil, err
 	}
 	dir, local, err := resolveModelDir(modelID, lc)
 	if err != nil {
@@ -346,18 +351,48 @@ func LoadModel(modelID string, opts ...LoadOption) (*CausalLM, error) {
 		ws.close()
 		return nil, err
 	}
-	return &CausalLM{model: mdl, cfg: cfg, gen: gen, weights: ws}, nil
+	deviceName := "cpu"
+	if devSpec.kind != deviceCPU {
+		if cudaMdl, cerr := uploadModelToCUDA(mdl, cfg, devSpec.cudaID); cerr != nil {
+			if devSpec.kind == deviceCUDA {
+				ws.close()
+				return nil, fmt.Errorf("load model on cuda:%d: %w", devSpec.cudaID, cerr)
+			}
+			// WithDevice("auto"): keep the CPU model when CUDA is unavailable
+			// or the model does not fit in the device memory.
+		} else {
+			mdl = cudaMdl
+			deviceName = fmt.Sprintf("cuda:%d", devSpec.cudaID)
+		}
+	}
+	return &CausalLM{model: mdl, cfg: cfg, gen: gen, weights: ws, device: deviceName}, nil
 }
 
-// Close releases the memory-mapped weight files. The model must not be used
-// after Close.
+// Close releases the memory-mapped weight files and any device resources. The
+// model must not be used after Close.
 func (m *CausalLM) Close() error {
 	if m == nil || m.weights == nil {
 		return nil
 	}
-	err := m.weights.close()
+	var firstErr error
+	if m.model != nil {
+		if err := m.model.close(); err != nil {
+			firstErr = err
+		}
+	}
+	if err := m.weights.close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	m.weights = nil
-	return err
+	return firstErr
+}
+
+// Device returns the device the model runs on: "cpu" or "cuda:<id>".
+func (m *CausalLM) Device() string {
+	if m == nil {
+		return ""
+	}
+	return m.device
 }
 
 // ModelType returns the model family, e.g. "qwen2", "llama", "qwen3",

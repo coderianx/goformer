@@ -2,7 +2,7 @@
 //
 // Usage:
 //
-//	go run ./examples/chat -model "Qwen/Qwen2.5-0.5B-Instruct" "What is the Go programming language?"
+//	go run ./examples/chat -model "Qwen/Qwen2.5-0.5B-Instruct" -device cuda "What is the Go programming language?"
 package main
 
 import (
@@ -16,6 +16,7 @@ import (
 
 func main() {
 	modelID := flag.String("model", "Qwen/Qwen2.5-0.5B-Instruct", "Hugging Face model ID or local model directory")
+	device := flag.String("device", "cpu", `compute device: "cpu", "cuda", "cuda:N" or "auto"`)
 	maxTokens := flag.Int("max-new-tokens", 200, "maximum number of new tokens to generate")
 	temperature := flag.Float64("temperature", 0.7, "sampling temperature")
 	greedy := flag.Bool("greedy", false, "use greedy decoding instead of sampling")
@@ -31,7 +32,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "failed to load tokenizer:", err)
 		os.Exit(1)
 	}
-	model, err := goformer.AutoModelForCausalLM.FromPretrained(*modelID)
+	model, err := goformer.AutoModelForCausalLM.FromPretrained(*modelID, goformer.WithDevice(*device))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "failed to load model:", err)
 		os.Exit(1)

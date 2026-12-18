@@ -30,7 +30,11 @@ func TestIntegrationRealModel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load tokenizer: %v", err)
 	}
-	model, err := AutoModelForCausalLM.FromPretrained(modelID)
+	var loadOpts []LoadOption
+	if dev := os.Getenv("GOFORMER_TEST_DEVICE"); dev != "" {
+		loadOpts = append(loadOpts, WithDevice(dev))
+	}
+	model, err := AutoModelForCausalLM.FromPretrained(modelID, loadOpts...)
 	if err != nil {
 		t.Fatalf("load model: %v", err)
 	}
@@ -57,7 +61,7 @@ func TestIntegrationRealModel(t *testing.T) {
 		}
 	}
 	text := tokenizer.Decode(out[len(ids):], WithSkipSpecialTokens(true))
-	t.Logf("model=%s prompt_tokens=%d generated=%d text=%q", model.ModelType(), len(ids), len(out)-len(ids), text)
+	t.Logf("model=%s device=%s prompt_tokens=%d generated=%d text=%q", model.ModelType(), model.Device(), len(ids), len(out)-len(ids), text)
 
 	// Streaming Chat must agree with the tokens generated above.
 	var streamed strings.Builder

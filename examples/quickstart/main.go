@@ -18,6 +18,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// Pass goformer.WithDevice("cuda") (or "auto") to run on an NVIDIA GPU.
 	model, err := goformer.AutoModelForCausalLM.FromPretrained(modelID)
 	if err != nil {
 		log.Fatal(err)

@@ -3,11 +3,15 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/coderianx/goformer.svg)](https://pkg.go.dev/github.com/coderianx/goformer)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Goformer is a pure Go inference library that runs Hugging Face language models directly, without Python and without CGO. Its API is inspired by the Python `transformers` library: you give it a model name, Goformer downloads the files from the Hugging Face Hub (or reads them from its cache), loads the tokenizer and the model, applies the chat template and generates text.
+Goformer is a pure Go inference library that runs Hugging Face language models directly, without Python and without CGO. Choose the CPU (always available) or an optional CUDA GPU, and load any supported model by its Hugging Face ID. Goformer downloads the files from the Hugging Face Hub (or reads them from its cache), loads the tokenizer and the model on the requested device, applies the chat template and generates text.
 
 ```go
 tokenizer, err := goformer.AutoTokenizer.FromPretrained("Qwen/Qwen2.5-0.5B-Instruct")
 model, err := goformer.AutoModelForCausalLM.FromPretrained("Qwen/Qwen2.5-0.5B-Instruct")
+
+// Or run the same model on an NVIDIA GPU:
+model, err = goformer.AutoModelForCausalLM.FromPretrained("Qwen/Qwen2.5-0.5B-Instruct",
+	goformer.WithDevice("cuda"))
 ```
 
 ## Table of Contents
@@ -15,12 +19,13 @@ model, err := goformer.AutoModelForCausalLM.FromPretrained("Qwen/Qwen2.5-0.5B-In
 - [Features](#features)
 - [Installation](#installation)
 - [Quick Start](#quick-start)
+- [Devices: CPU and CUDA GPU](#devices-cpu-and-cuda-gpu)
 - [Supported Models](#supported-models)
-- [Verified Models](#verified-models)
+- [Verified Models and Performance](#verified-models-and-performance)
 - [Generation Options](#generation-options)
 - [Loading Options](#loading-options)
 - [API Summary](#api-summary)
-- [Runtime and Performance](#runtime-and-performance)
+- [Runtime and Architecture Notes](#runtime-and-architecture-notes)
 - [Limitations](#limitations)
 - [Testing](#testing)
 - [Examples](#examples)
@@ -29,8 +34,9 @@ model, err := goformer.AutoModelForCausalLM.FromPretrained("Qwen/Qwen2.5-0.5B-In
 
 ## Features
 
-- **Pure Go, no CGO**: builds with a single `go build`; no Python, PyTorch or external runtime required.
+- **Pure Go, no CGO**: builds with a single `go build`; no Python, PyTorch, CUDA toolkit or C compiler required. CPU inference works everywhere; CUDA is loaded dynamically at runtime through the NVIDIA driver.
 - **Transformers-style API**: `AutoTokenizer.FromPretrained`, `AutoModelForCausalLM.FromPretrained`, `ApplyChatTemplate`, `Generate`, `Decode`.
+- **CPU or GPU, your choice**: `WithDevice("cpu" | "cuda" | "cuda:N" | "auto")`. The same model code runs on both backends; CPU is the default.
 - **Hugging Face Hub integration**: automatic download by model ID, caching, reuse, sharded (`model.safetensors.index.json`) and single-file `safetensors` support, and resumable downloads using HTTP Range.
 - **Supported architectures**:
   - Qwen2 / Qwen2.5 (`Qwen2ForCausalLM`)
@@ -38,12 +44,12 @@ model, err := goformer.AutoModelForCausalLM.FromPretrained("Qwen/Qwen2.5-0.5B-In
   - Qwen3 (`Qwen3ForCausalLM`; thinking mode can be disabled through a template variable)
   - Gemma 2 (`Gemma2ForCausalLM`)
   - Gemma 3 (`Gemma3ForCausalLM`, and the language-model part of `Gemma3ForConditionalGeneration` for 4B+ multimodal checkpoints)
+- **Batched prefill**: prompt tokens are processed in chunks on both backends. The CPU chunked path reuses every weight row across tokens; the CUDA path uses tiled bf16 GEMM kernels (up to 16 tokens per chunk).
 - **Fast tokenizer**: `tokenizer.json` (BPE) support; byte-level (Qwen/Llama), SentencePiece-style byte-fallback (Gemma), `Digits`, added/special tokens, BOS/EOS post-processors.
 - **Jinja chat template engine**: dependency-free subset that matches the Qwen2.5, Qwen3, Llama 3.2, Gemma 2 and Gemma 3 templates.
 - **Generation options**: `max_new_tokens`, `temperature`, `top_p`, `top_k`, `repetition_penalty`, `do_sample`, `seed`, token callbacks and streaming text output.
-- **Accelerated kernels**: bf16 matrix-vector products with AVX2+FMA on amd64; portable pure Go fallback on other platforms.
-- **Memory friendly**: weights are `mmap`-ed from disk without copying; the KV cache grows on demand.
-- **Concurrency-safe**: multiple `Generate`/`Chat` calls can run concurrently on the same model.
+- **Memory friendly**: CPU weights are `mmap`-ed from disk without copying; the KV cache grows on demand on both backends.
+- **Concurrency-safe**: multiple `Generate`/`Chat` calls can run concurrently on the same model, on CPU or GPU (each call gets its own KV cache and CUDA stream).
 
 ## Installation
 
@@ -51,7 +57,7 @@ model, err := goformer.AutoModelForCausalLM.FromPretrained("Qwen/Qwen2.5-0.5B-In
 go get github.com/coderianx/goformer
 ```
 
-Requires Go 1.24+ and a Hugging Face model that ships a `tokenizer.json`.
+Requires Go 1.25+ and a Hugging Face model that ships a `tokenizer.json`.
 
 ## Quick Start
 
@@ -83,6 +89,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	// Pass goformer.WithDevice("cuda") (or "auto") to run on an NVIDIA GPU.
 	model, err := goformer.AutoModelForCausalLM.FromPretrained(modelID)
 	if err != nil {
 		log.Fatal(err)
@@ -143,6 +150,42 @@ answer, err := model.Chat(tokenizer, messages,
 )
 ```
 
+## Devices: CPU and CUDA GPU
+
+CPU inference is the default and works on every platform. To use an NVIDIA GPU, pass `WithDevice` to `LoadModel` / `AutoModelForCausalLM.FromPretrained`:
+
+```go
+// Default: CPU
+model, err := goformer.AutoModelForCausalLM.FromPretrained(modelID)
+
+// CUDA device 0
+model, err := goformer.AutoModelForCausalLM.FromPretrained(modelID, goformer.WithDevice("cuda"))
+model, err := goformer.AutoModelForCausalLM.FromPretrained(modelID, goformer.WithDevice("cuda:0"))
+
+// CUDA if available and the model fits, otherwise CPU
+model, err := goformer.AutoModelForCausalLM.FromPretrained(modelID, goformer.WithDevice("auto"))
+
+fmt.Println(model.Device()) // "cpu", "cuda:0", ...
+```
+
+You can inspect the available GPUs at runtime:
+
+```go
+for _, d := range goformer.AvailableDevices() {
+	fmt.Printf("%s:%d %s cc %d.%d %.1f GiB\n",
+		d.Type, d.ID, d.Name, d.ComputeMajor, d.ComputeMinor, float64(d.MemoryBytes)/(1<<30))
+}
+```
+
+### CUDA backend details
+
+- **No CGO, no CUDA toolkit at build time**: kernels are written in CUDA C (`cuda_kernels.cu`), compiled to PTX ahead of time and embedded in the Go binary. At runtime the NVIDIA driver library (`libcuda.so.1`) is loaded through `purego`; only the regular NVIDIA driver is required on the machine.
+- **Requirements**: Linux, an NVIDIA GPU with compute capability 8.0 or newer (Ampere, Ada, Hopper, Blackwell) and a current NVIDIA driver. Other platforms fall back to CPU under `WithDevice("auto")`, or return a clear error under `WithDevice("cuda")`.
+- **Weights**: copied to VRAM as bf16 at load time (F32/F16 checkpoints are converted during upload); activations are f32 and attention/KV cache are f32, so results stay very close to the CPU/PyTorch reference.
+- **Batched prefill**: prompt tokens are processed in chunks of up to 16 using shared-memory tiled GEMM kernels; decode uses warp-per-row GEMV kernels.
+- **Memory checks**: the weight memory requirement is checked before uploading and reported clearly if the GPU has not enough free VRAM. Generation states (KV cache and scratch) are allocated per call and freed by `Generate`/`Chat` or when the model is closed.
+- **Multi-GPU**: choose a device with `WithDevice("cuda:N")`. A single model lives on one device.
+
 ## Supported Models
 
 | Family | `config.json` architecture | Example model IDs |
@@ -153,6 +196,8 @@ answer, err := model.Chat(tokenizer, messages,
 | Gemma 2 | `Gemma2ForCausalLM` | `google/gemma-2-2b-it`, `unsloth/gemma-2-2b-it` |
 | Gemma 3 | `Gemma3ForCausalLM`, `Gemma3ForConditionalGeneration` | `google/gemma-3-1b-it`, `google/gemma-3-4b-it`, `unsloth/gemma-3-4b-it` |
 
+All supported families run on both the CPU and CUDA backends.
+
 Notes:
 
 - Gated repositories such as `meta-llama/*` and `google/gemma*` require accepting the license on Hugging Face and using the `HF_TOKEN` environment variable or the `goformer.WithToken("hf_...")` option. Open mirrors of the same models (for example `unsloth/*`) work without a token.
@@ -161,21 +206,37 @@ Notes:
 - Only "fast" tokenizers with a `tokenizer.json` are supported. Legacy slow tokenizers that only ship `tokenizer.model` / `vocab.json` are not supported.
 - Fine-tunes that use the same architecture (for example Qwen2.5-Coder/Math, Llama/Gemma derivatives) work without any extra code as long as their configs are compatible.
 
-## Verified Models
+## Verified Models and Performance
 
-The following models were verified against Python `transformers` (PyTorch, float32, CPU) outputs:
+The following models were verified against Python `transformers` (PyTorch, float32, CPU) outputs. CPU and CUDA logits/argmax were compared on the same prompts:
 
-| Model | Verification |
-|---|---|
-| `Qwen/Qwen2.5-0.5B-Instruct` | Logits matched within ~4e-5; greedy tokens and repetition-penalized generation matched exactly |
-| `Qwen/Qwen3-0.6B` | Logits matched within ~7e-5; greedy tokens matched; `enable_thinking=false` works |
-| `unsloth/Llama-3.2-1B-Instruct` | Logits matched within ~4e-5; greedy tokens matched |
-| `unsloth/gemma-2-2b-it` | Greedy tokens matched exactly |
-| `unsloth/gemma-3-1b-it` | Logits matched within ~5e-5; on a 569-token long context (past the sliding window) logits and tokens also matched |
-| `unsloth/gemma-3-4b-it` | Sharded weights, `text_config`, legacy `language_model.model.` prefix, linear RoPE and tied embedding paths produced coherent output |
-| `HuggingFaceTB/SmolLM2-135M-Instruct` | Fresh Hub download, tokenizer parity, chat and cache reload verified |
+| Model | Logit agreement (CPU / CUDA vs PyTorch) | Greedy tokens |
+|---|---|---|
+| `Qwen/Qwen2.5-0.5B-Instruct` | ~4e-5 / ~3e-5 | exact |
+| `Qwen/Qwen3-0.6B` | ~7e-5 / ~5e-5 | exact |
+| `unsloth/Llama-3.2-1B-Instruct` | ~4e-5 / ~2e-5 | exact |
+| `unsloth/gemma-2-2b-it` | ~0.076 / ~0.076 (softcap amplification) | exact |
+| `unsloth/gemma-3-1b-it` | ~5e-5 / ~4e-5 | exact |
+| `unsloth/gemma-3-1b-it` (569-token context) | ~4.5e-4 / ~4.6e-4 | exact |
+| `unsloth/gemma-3-4b-it` | coherent output on CPU and CUDA | — |
+| `HuggingFaceTB/SmolLM2-135M-Instruct` | Hub download, tokenizer parity, chat and cache reload verified | — |
 
-In addition, the tokenizer was compared against 6 real tokenizers through Python `tokenizers` on 250 random strings (no encode/decode differences).
+In addition, the tokenizer was compared against 6 real tokenizers through Python `tokenizers` on 250 random strings (no encode/decode differences). Synthetic tests verify that GPU logits match CPU logits within ~1e-6 for all five architecture families.
+
+Measured on this development machine (Intel i7-13650HX, 20 threads; NVIDIA RTX 4060 Laptop GPU 8 GB, compute capability 8.9):
+
+| Model | CPU decode | CUDA decode | CUDA prefill (569–590 tokens) |
+|---|---|---|---|
+| `Qwen2.5-0.5B-Instruct` | ~11 tok/s | ~170 tok/s | ~0.8 s |
+| `Qwen3-0.6B` | — | ~145 tok/s | ~1.0 s |
+| `Llama-3.2-1B-Instruct` | — | ~85 tok/s | ~1.7 s |
+| `Gemma-3-1B-it` | — | ~93 tok/s | ~1.3 s (~20× faster than CPU) |
+| `Gemma-2-2B-it` | — | ~30 tok/s | ~3.4 s |
+| `Gemma-3-4B-it` | — | ~25 tok/s (short context, 8 GB GPU) | — |
+
+Decode figures are measured after prefill on a short prompt. Numbers depend heavily on CPU, GPU and memory bandwidth.
+
+**VRAM note:** `gemma-3-4b-it` language weights take roughly 7.7 GB in bf16. It loads and runs on an 8 GB RTX 4060 for short prompts, but there is little room left for the KV cache; use a 12 GB+ GPU (or the CPU) for longer contexts with 4B models. Quantized weights are not supported yet.
 
 ## Generation Options
 
@@ -201,6 +262,7 @@ In addition, the tokenizer was compared against 6 real tokenizers through Python
 
 | Option | Description |
 |---|---|
+| `WithDevice(device)` | Compute device for `LoadModel`: `"cpu"` (default), `"cuda"`, `"cuda:N"` or `"auto"`. |
 | `WithCacheDir(dir)` | Cache directory for downloaded files. Default: `$GOFORMER_CACHE`, or `<user cache dir>/goformer`. |
 | `WithRevision(rev)` | Hub revision (branch, tag or commit). Default `main`. |
 | `WithToken(token)` | Access token for gated/private repositories. Default: `$HF_TOKEN` or `$HUGGING_FACE_HUB_TOKEN`. |
@@ -212,12 +274,17 @@ In addition, the tokenizer was compared against 6 real tokenizers through Python
 A local model directory can also be passed directly:
 
 ```go
-model, err := goformer.AutoModelForCausalLM.FromPretrained("./models/qwen2.5-0.5b")
+model, err := goformer.AutoModelForCausalLM.FromPretrained("./models/qwen2.5-0.5b", goformer.WithDevice("auto"))
 ```
 
 The directory must contain `config.json`, `tokenizer.json` and `model.safetensors` (or `model.safetensors.index.json` plus its shards).
 
 ## API Summary
+
+### Devices
+
+- `WithDevice(device string) LoadOption`, `model.Device() string`
+- `AvailableDevices() []DeviceInfo` — `DeviceInfo{Type, ID, Name, MemoryBytes, ComputeMajor, ComputeMinor}`
 
 ### Tokenizer
 
@@ -238,55 +305,73 @@ tokenizer, err := goformer.AutoTokenizer.FromPretrained(modelID) // or goformer.
 ### Model
 
 ```go
-model, err := goformer.AutoModelForCausalLM.FromPretrained(modelID) // or goformer.LoadModel(modelID)
+model, err := goformer.AutoModelForCausalLM.FromPretrained(modelID, goformer.WithDevice("auto"))
 defer model.Close()
 ```
 
 - `Generate(inputIDs []int, opts ...GenerateOption) ([]int, error)`
 - `Chat(tokenizer *Tokenizer, messages []Message, opts ...ChatOption) (string, error)`
-- `Close() error` — releases the `mmap`-ed files; do not use the model after closing it.
-- `ModelType() string`, `VocabSize() int`, `MaxPosition() int`
+- `Close() error` — releases the `mmap`-ed files and any GPU memory; do not use the model after closing it.
+- `ModelType() string`, `Device() string`, `VocabSize() int`, `MaxPosition() int`
 
-`CausalLM` is safe for concurrent use: every `Generate`/`Chat` call allocates its own KV cache and scratch buffers. Do not call `Close` concurrently with generation.
+`CausalLM` is safe for concurrent use: every `Generate`/`Chat` call allocates its own KV cache, scratch buffers and (on CUDA) its own stream. Do not call `Close` concurrently with generation.
 
-## Runtime and Performance
+## Runtime and Architecture Notes
 
-- Weights are `mmap`-ed and kept in `bf16`/`f16` in place; activations are `float32`.
-- Generation is layer-by-layer for a single sequence (batch=1). Prompt tokens fill the KV cache one by one, then every new token runs through all layers.
-- On amd64 CPUs the AVX2+FMA kernel is selected automatically; other architectures use a pure Go loop (slower; numeric results may differ negligibly).
-- Example: on a 20-thread i7-13650HX, `Qwen/Qwen2.5-0.5B-Instruct` generates at roughly 11 tokens/s with greedy decoding (60 new tokens). Speed depends on the CPU, memory bandwidth and model size.
-- On long prompts the initial tokens are produced more slowly than with batched prefill because prompt tokens are processed one at a time.
+- Every model has a shared front end (config parsing, weight validation, architecture registry) and a device backend selected at load time. CPU and CUDA backends implement the same internal `causalModel` interface, so generation, sampling, chat templates and the public API are device-independent.
+- **CPU backend**: `mmap`-ed weights in bf16/f16/f32; AVX2+FMA bf16 dot products on amd64; tiled batched prefill that reuses weight rows across up to 8 tokens; pure Go fallback on other platforms.
+- **CUDA backend**: weights uploaded to VRAM as bf16; f32 activations and KV cache; dynamically loaded driver API via `purego`; custom PTX kernels for GEMV, tiled shared-memory GEMM, RMSNorm, RoPE, GQA causal attention with online softmax, SiLU/GELU and elementwise ops.
+- Prompt tokens are pre-filled in chunks (CPU: 8 tokens, CUDA: 16 tokens); generated tokens are decoded one at a time with the KV cache.
+- The KV cache starts small and grows geometrically up to the maximum sequence length needed for the call, on both backends.
 
 ## Limitations
 
-- CPU inference only (v1). No GPU/CUDA support.
-- Batch size 1; for multiple concurrent requests, run multiple `Generate` calls in parallel.
+- **CUDA backend**: Linux only in this release, NVIDIA GPUs with compute capability 8.0+ (Ampere or newer), and an installed NVIDIA driver. No CUDA toolkit or cuBLAS is needed. macOS/Metal, Windows CUDA, AMD ROCm and Vulkan are not supported yet.
+- **No quantized weights**: only F32/F16/BF16 safetensors. This limits how large a model fits in VRAM (see the Gemma 3 4B note above).
+- **CPU inference** is available everywhere but slower than GPU; single-token decode is bound by memory bandwidth.
+- **Batch size 1 per call**: for multiple concurrent requests, run multiple `Generate` calls in parallel (on CUDA each call uses its own stream; the GPU schedules them).
 - No tool calling, image/audio input or multimodal inference (Gemma 3 runs its text part only).
 - Chat templates support a commonly used subset of Jinja: `if/elif/else`, `for/else`, `loop.*`, `set`, `namespace`, slicing, common filters (`trim`, `length`, `tojson`, `default`, `join`, ...), tests (`defined`, `string`, `iterable`, `mapping`, `none`, ...), `strftime_now` and `raise_exception`. Advanced Jinja features outside this subset (macros, imports) are not supported.
 - `Chat` works with text-only `Message` values; extra template variables can be passed with `WithTemplateVariable`.
-- Only `safetensors` (F32/F16/BF16) and fast `tokenizer.json` (BPE) are supported; custom Python code requiring `trust_remote_code` is not executed.
+- Custom Python code requiring `trust_remote_code` is not executed.
 
 ## Testing
 
 ```bash
 go test ./...
+go test -race ./...
 ```
 
-The repository tests require no network access: they cover synthetic tokenizers, end-to-end generation with tiny synthetic models, safetensors parsing, configuration, RoPE math, sampling, the chat template engine, concurrency and the download logic (against a local test server).
+The repository tests require no network access: they cover synthetic tokenizers, end-to-end generation with tiny synthetic models on CPU and (when a CUDA GPU is present) CUDA, safetensors parsing, configuration, RoPE math, sampling, the chat template engine, concurrency, batched prefill parity and the download logic (against a local test server). CUDA tests skip automatically on machines without an NVIDIA GPU.
 
-Quick smoke test with a real model:
+Smoke test with a real model (CPU by default, or set `GOFORMER_TEST_DEVICE`):
 
 ```bash
 GOFORMER_TEST_MODEL=/path/to/model-dir go test -run TestIntegrationRealModel -v
+GOFORMER_TEST_MODEL=/path/to/model-dir GOFORMER_TEST_DEVICE=cuda go test -run TestIntegrationRealModel -v
+```
+
+To regenerate the embedded PTX after changing `cuda_kernels.cu` (not needed for normal builds; see `scripts/gen-cuda-ptx.sh`):
+
+```bash
+CUDA_PATH=/path/to/cuda ./scripts/gen-cuda-ptx.sh
 ```
 
 ## Examples
 
 - [`examples/quickstart`](examples/quickstart/main.go) — the complete `AutoTokenizer` / `AutoModelForCausalLM` / `Generate` flow shown above.
-- [`examples/chat`](examples/chat/main.go) — configurable streaming `Chat` example:
+- [`examples/chat`](examples/chat/main.go) — configurable streaming `Chat` example with a `-device` flag:
 
 ```bash
 go run ./examples/chat -model "Qwen/Qwen2.5-0.5B-Instruct" "What is the Go programming language?"
+go run ./examples/chat -model "Qwen/Qwen2.5-0.5B-Instruct" -device cuda "What is the Go programming language?"
+```
+
+- [`examples/gpu`](examples/gpu/main.go) — GPU-focused example: lists the CUDA devices reported by the driver, loads the model on CUDA with `WithDevice`, streams the answer and reports time-to-first-token and decode tokens/s (also supports `-device auto` and `-device cpu`):
+
+```bash
+go run ./examples/gpu -model "Qwen/Qwen2.5-0.5B-Instruct" "What is the Go programming language?"
+go run ./examples/gpu -model "Qwen/Qwen2.5-0.5B-Instruct" -greedy -max-new-tokens 64 "What is 2+2?"
 ```
 
 ## Contributing and Architecture

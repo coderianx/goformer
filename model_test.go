@@ -11,12 +11,18 @@ import (
 
 func modelLogits(t *testing.T, m *CausalLM, ids []int) []float32 {
 	t.Helper()
-	st := m.model.newRunState(len(ids) + 1)
-	for pos, id := range ids {
-		m.model.forwardToken(id, pos, st)
+	st, err := m.model.newRunState(len(ids) + 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.close()
+	if err := m.model.forwardTokens(ids, 0, st); err != nil {
+		t.Fatal(err)
 	}
 	out := make([]float32, m.model.vocabSize())
-	m.model.logits(st, out)
+	if err := m.model.logits(st, out); err != nil {
+		t.Fatal(err)
+	}
 	return out
 }
 
@@ -349,4 +355,53 @@ func TestConcurrentGenerate(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestPrefillMatchesSequential(t *testing.T) {
+	for _, family := range []string{"qwen2", "llama", "qwen3", "gemma2", "gemma3cg"} {
+		t.Run(family, func(t *testing.T) {
+			dir := writeSyntheticModelDir(t, family, "F32")
+			m, err := LoadModel(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			// Length 21 exercises multiple prefill chunks and a partial tail;
+			// then one more token exercises KV cache reuse after prefill.
+			ids := []int{5, 10, 65, 70, 72, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100, 33, 40, 41, 42, 43, 44}
+			batchLogits := modelLogits(t, m, ids)
+			batchNext := modelLogits(t, m, append(append([]int{}, ids...), 45))
+
+			st, err := m.model.newRunState(len(ids) + 2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.close()
+			for pos, id := range ids {
+				if err := m.model.forwardToken(id, pos, st); err != nil {
+					t.Fatal(err)
+				}
+			}
+			seqLogits := make([]float32, m.model.vocabSize())
+			if err := m.model.logits(st, seqLogits); err != nil {
+				t.Fatal(err)
+			}
+			diff, at := maxAbsDiff(batchLogits, seqLogits)
+			if diff > 1e-4 {
+				t.Fatalf("prefill logits differ from sequential decode: max diff %v at %d", diff, at)
+			}
+			// Continue decoding one token from the batch-prefilled state.
+			if err := m.model.forwardToken(45, len(ids), st); err != nil {
+				t.Fatal(err)
+			}
+			nextLogits := make([]float32, m.model.vocabSize())
+			if err := m.model.logits(st, nextLogits); err != nil {
+				t.Fatal(err)
+			}
+			diff, at = maxAbsDiff(batchNext, nextLogits)
+			if diff > 2e-4 {
+				t.Fatalf("post-prefill decode logits differ: max diff %v at %d", diff, at)
+			}
+		})
+	}
 }
