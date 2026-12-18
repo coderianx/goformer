@@ -1,0 +1,299 @@
+package goformer
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"math"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+type stEntry struct {
+	name  string
+	shape []int
+	vals  []float32
+}
+
+// writeSafetensors writes a minimal safetensors file for tests. The payload is
+// not force-aligned, which also exercises the unaligned tensor copy path.
+func writeSafetensors(t *testing.T, path string, entries []stEntry, dtype string) {
+	t.Helper()
+	header := make(map[string]any, len(entries))
+	var payload bytes.Buffer
+	for _, e := range entries {
+		start := payload.Len()
+		for _, v := range e.vals {
+			switch dtype {
+			case "F32":
+				_ = binary.Write(&payload, binary.LittleEndian, math.Float32bits(v))
+			case "BF16":
+				_ = binary.Write(&payload, binary.LittleEndian, uint16(math.Float32bits(v)>>16))
+			default:
+				t.Fatalf("unsupported test dtype %q", dtype)
+			}
+		}
+		end := payload.Len()
+		header[e.name] = map[string]any{
+			"dtype":        dtype,
+			"shape":        e.shape,
+			"data_offsets": []int{start, end},
+		}
+	}
+	hb, err := json.Marshal(header)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	_ = binary.Write(&buf, binary.LittleEndian, uint64(len(hb)))
+	buf.Write(hb)
+	buf.Write(payload.Bytes())
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeJSON(t *testing.T, path string, v any) {
+	t.Helper()
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const (
+	synthVocab  = 320
+	synthHidden = 24
+	synthInter  = 48
+	synthLayers = 2
+	synthHeads  = 2
+	synthKV     = 1
+	synthMaxPos = 64
+)
+
+// writeSyntheticTokenizer writes a byte-level tokenizer (one token per UTF-8
+// byte) with a few added special tokens and a simple chat template.
+func writeSyntheticTokenizer(t *testing.T, dir string) {
+	t.Helper()
+	vocab := make(map[string]int, 256)
+	for b := 0; b < 256; b++ {
+		vocab[string(byteLevelEncodeTable[b])] = b
+	}
+	tokJSON := map[string]any{
+		"version": "1.0",
+		"added_tokens": []map[string]any{
+			{"id": 256, "content": "<|im_start|>", "special": true, "lstrip": false, "rstrip": false, "normalized": false, "single_word": false},
+			{"id": 257, "content": "<|im_end|>", "special": true, "lstrip": false, "rstrip": false, "normalized": false, "single_word": false},
+			{"id": 258, "content": "<|bos|>", "special": true, "lstrip": false, "rstrip": false, "normalized": false, "single_word": false},
+		},
+		"normalizer": nil,
+		"pre_tokenizer": map[string]any{
+			"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false,
+		},
+		"post_processor": map[string]any{
+			"type": "TemplateProcessing",
+			"single": []any{
+				map[string]any{"SpecialToken": map[string]any{"id": "<|bos|>", "type_id": 0}},
+				map[string]any{"Sequence": map[string]any{"id": "A", "type_id": 0}},
+			},
+			"pair": []any{},
+			"special_tokens": map[string]any{
+				"<|bos|>": map[string]any{"id": "<|bos|>", "ids": []int{258}, "tokens": []string{"<|bos|>"}},
+			},
+		},
+		"decoder": map[string]any{
+			"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false,
+		},
+		"model": map[string]any{
+			"type": "BPE", "vocab": vocab, "merges": []any{},
+		},
+	}
+	writeJSON(t, filepath.Join(dir, "tokenizer.json"), tokJSON)
+	tokCfg := map[string]any{
+		"bos_token":                    "<|bos|>",
+		"eos_token":                    "<|im_end|>",
+		"added_tokens_decoder":         map[string]any{},
+		"clean_up_tokenization_spaces": false,
+		"chat_template": "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}" +
+			"{% if add_generation_prompt %}assistant: {% endif %}",
+	}
+	writeJSON(t, filepath.Join(dir, "tokenizer_config.json"), tokCfg)
+}
+
+// writeSyntheticModelDir creates a small but complete model directory for the
+// given architecture family ("qwen2", "llama", "qwen3", "gemma2" or
+// "gemma3cg") with deterministic random weights in the given safetensors dtype.
+func writeSyntheticModelDir(t *testing.T, family, dtype string) string {
+	t.Helper()
+	dir := t.TempDir()
+	rng := rand.New(rand.NewPCG(7, 11))
+	randMat := func(rows, cols int, scale float64) []float32 {
+		out := make([]float32, rows*cols)
+		for i := range out {
+			out[i] = float32(rng.NormFloat64() * scale)
+		}
+		return out
+	}
+	randVec := func(n int, center float64, scale float64) []float32 {
+		out := make([]float32, n)
+		for i := range out {
+			out[i] = float32(center + rng.NormFloat64()*scale)
+		}
+		return out
+	}
+
+	headDim := 12
+	isGemma := family == "gemma2" || family == "gemma3cg"
+	if family == "qwen3" || family == "gemma3cg" {
+		headDim = 16 // deliberately differs from hidden_size/num_attention_heads
+	}
+	qDim := synthHeads * headDim
+	kvDim := synthKV * headDim
+
+	prefix := "model."
+	if family == "gemma3cg" {
+		prefix = "language_model.model."
+	}
+	var entries []stEntry
+	add := func(suffix string, shape []int, vals []float32) {
+		entries = append(entries, stEntry{name: prefix + suffix, shape: shape, vals: vals})
+	}
+	normVec := func(n int) []float32 {
+		if isGemma {
+			return randVec(n, 0, 0.1) // Gemma norms use (1 + weight)
+		}
+		return randVec(n, 1, 0.1)
+	}
+
+	add("embed_tokens.weight", []int{synthVocab, synthHidden}, randMat(synthVocab, synthHidden, 0.08))
+	add("norm.weight", []int{synthHidden}, normVec(synthHidden))
+	for i := 0; i < synthLayers; i++ {
+		p := "layers." + itoa(i) + "."
+		add(p+"input_layernorm.weight", []int{synthHidden}, normVec(synthHidden))
+		add(p+"post_attention_layernorm.weight", []int{synthHidden}, normVec(synthHidden))
+		if isGemma {
+			add(p+"pre_feedforward_layernorm.weight", []int{synthHidden}, normVec(synthHidden))
+			add(p+"post_feedforward_layernorm.weight", []int{synthHidden}, normVec(synthHidden))
+		}
+		add(p+"self_attn.q_proj.weight", []int{qDim, synthHidden}, randMat(qDim, synthHidden, 0.06))
+		add(p+"self_attn.k_proj.weight", []int{kvDim, synthHidden}, randMat(kvDim, synthHidden, 0.06))
+		add(p+"self_attn.v_proj.weight", []int{kvDim, synthHidden}, randMat(kvDim, synthHidden, 0.06))
+		add(p+"self_attn.o_proj.weight", []int{synthHidden, qDim}, randMat(synthHidden, qDim, 0.06))
+		if family == "qwen2" {
+			add(p+"self_attn.q_proj.bias", []int{qDim}, randVec(qDim, 0, 0.02))
+			add(p+"self_attn.k_proj.bias", []int{kvDim}, randVec(kvDim, 0, 0.02))
+			add(p+"self_attn.v_proj.bias", []int{kvDim}, randVec(kvDim, 0, 0.02))
+		}
+		if family == "qwen3" || family == "gemma3cg" {
+			add(p+"self_attn.q_norm.weight", []int{headDim}, normVec(headDim))
+			add(p+"self_attn.k_norm.weight", []int{headDim}, normVec(headDim))
+		}
+		add(p+"mlp.gate_proj.weight", []int{synthInter, synthHidden}, randMat(synthInter, synthHidden, 0.06))
+		add(p+"mlp.up_proj.weight", []int{synthInter, synthHidden}, randMat(synthInter, synthHidden, 0.06))
+		add(p+"mlp.down_proj.weight", []int{synthHidden, synthInter}, randMat(synthHidden, synthInter, 0.06))
+	}
+	textConfig := map[string]any{
+		"hidden_size":             synthHidden,
+		"intermediate_size":       synthInter,
+		"num_hidden_layers":       synthLayers,
+		"num_attention_heads":     synthHeads,
+		"num_key_value_heads":     synthKV,
+		"head_dim":                headDim,
+		"vocab_size":              synthVocab,
+		"max_position_embeddings": synthMaxPos,
+		"rms_norm_eps":            1e-5,
+		"rope_theta":              10000.0,
+		"tie_word_embeddings":     true,
+		"attention_bias":          family == "qwen2",
+		"bos_token_id":            258,
+		"eos_token_id":            319,
+		"pad_token_id":            0,
+	}
+	var config map[string]any
+	switch family {
+	case "qwen2":
+		textConfig["architectures"] = []string{"Qwen2ForCausalLM"}
+		textConfig["model_type"] = "qwen2"
+		config = textConfig
+	case "llama":
+		textConfig["architectures"] = []string{"LlamaForCausalLM"}
+		textConfig["model_type"] = "llama"
+		textConfig["tie_word_embeddings"] = false
+		config = textConfig
+		entries = append(entries, stEntry{name: "lm_head.weight", shape: []int{synthVocab, synthHidden}, vals: randMat(synthVocab, synthHidden, 0.06)})
+	case "qwen3":
+		textConfig["architectures"] = []string{"Qwen3ForCausalLM"}
+		textConfig["model_type"] = "qwen3"
+		textConfig["rope_theta"] = 1000000.0
+		config = textConfig
+	case "gemma2":
+		textConfig["architectures"] = []string{"Gemma2ForCausalLM"}
+		textConfig["model_type"] = "gemma2"
+		textConfig["hidden_activation"] = "gelu_pytorch_tanh"
+		textConfig["query_pre_attn_scalar"] = 16.0
+		textConfig["attn_logit_softcapping"] = 50.0
+		textConfig["final_logit_softcapping"] = 30.0
+		textConfig["sliding_window"] = 4
+		config = textConfig
+	case "gemma3cg":
+		textCfg := map[string]any{
+			"model_type":              "gemma3_text",
+			"hidden_size":             synthHidden,
+			"intermediate_size":       synthInter,
+			"num_hidden_layers":       synthLayers,
+			"num_attention_heads":     synthHeads,
+			"num_key_value_heads":     synthKV,
+			"head_dim":                headDim,
+			"vocab_size":              synthVocab,
+			"max_position_embeddings": synthMaxPos,
+			"rms_norm_eps":            1e-5,
+			"rope_theta":              1000000.0,
+			"rope_local_base_freq":    10000.0,
+			"rope_scaling":            map[string]any{"rope_type": "linear", "factor": 2.0},
+			"hidden_activation":       "gelu_pytorch_tanh",
+			"query_pre_attn_scalar":   16.0,
+			"sliding_window":          4,
+			"sliding_window_pattern":  2,
+			"tie_word_embeddings":     true,
+			"attention_bias":          false,
+		}
+		config = map[string]any{
+			"architectures": []string{"Gemma3ForConditionalGeneration"},
+			"model_type":    "gemma3",
+			"bos_token_id":  258,
+			"eos_token_id":  319,
+			"pad_token_id":  0,
+			"text_config":   textCfg,
+		}
+		// Unrelated vision weights must simply be ignored.
+		entries = append(entries, stEntry{name: "vision_tower.dummy.weight", shape: []int{2, 2}, vals: []float32{1, 2, 3, 4}})
+	}
+
+	writeSafetensors(t, filepath.Join(dir, "model.safetensors"), entries, dtype)
+	writeJSON(t, filepath.Join(dir, "config.json"), config)
+	writeJSON(t, filepath.Join(dir, "generation_config.json"), map[string]any{
+		"eos_token_id": 319,
+		"pad_token_id": 0,
+		"do_sample":    false,
+	})
+	writeSyntheticTokenizer(t, dir)
+	return dir
+}
+
+func itoa(n int) string {
+	if n < 10 {
+		return string(rune('0' + n))
+	}
+	return string(rune('0'+n/10)) + string(rune('0'+n%10))
+}

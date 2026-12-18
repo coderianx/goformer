@@ -1,0 +1,369 @@
+package goformer
+
+import (
+	"fmt"
+	"math"
+)
+
+// causalModel is the architecture-independent interface used by generation.
+type causalModel interface {
+	newRunState(cacheLen int) *runState
+	forwardToken(tokenID, pos int, st *runState)
+	logits(st *runState, out []float32)
+	vocabSize() int
+	maxPosition() int
+}
+
+// runState holds the per-generation scratch buffers and the KV cache. The KV
+// cache starts small and grows geometrically up to cacheLimit tokens so that
+// requesting a large max_new_tokens does not allocate huge buffers up front.
+type runState struct {
+	cacheLen   int // current KV cache capacity in tokens
+	cacheLimit int // maximum number of tokens that will be processed
+	kvDim      int
+	x          []float32
+	xn         []float32
+	tmp        []float32
+	residual   []float32
+	q          []float32
+	attn       []float32
+	gate       []float32
+	up         []float32
+
+	kCache [][]float32 // per layer: [cacheLen * kvDim]
+	vCache [][]float32
+	scores []float32 // attention scores scratch: [cacheLen]
+}
+
+func newBaseRunState(cacheLen, hidden, inter, qDim, kvDim, layers int) *runState {
+	initial := cacheLen
+	if initial > 256 {
+		initial = 256
+	}
+	if initial < 1 {
+		initial = 1
+	}
+	st := &runState{
+		cacheLen:   initial,
+		cacheLimit: cacheLen,
+		kvDim:      kvDim,
+		x:          make([]float32, hidden),
+		xn:         make([]float32, hidden),
+		tmp:        make([]float32, hidden),
+		residual:   make([]float32, hidden),
+		q:          make([]float32, qDim),
+		attn:       make([]float32, qDim),
+		gate:       make([]float32, inter),
+		up:         make([]float32, inter),
+		kCache:     make([][]float32, layers),
+		vCache:     make([][]float32, layers),
+		scores:     make([]float32, initial),
+	}
+	for i := 0; i < layers; i++ {
+		st.kCache[i] = make([]float32, initial*kvDim)
+		st.vCache[i] = make([]float32, initial*kvDim)
+	}
+	return st
+}
+
+// ensureKV makes sure the KV cache can store the token at position pos.
+func (st *runState) ensureKV(pos int) {
+	if pos < st.cacheLen {
+		return
+	}
+	newCap := st.cacheLen * 2
+	for newCap <= pos {
+		newCap *= 2
+	}
+	if newCap > st.cacheLimit {
+		newCap = st.cacheLimit
+	}
+	for i := range st.kCache {
+		nk := make([]float32, newCap*st.kvDim)
+		copy(nk, st.kCache[i])
+		st.kCache[i] = nk
+		nv := make([]float32, newCap*st.kvDim)
+		copy(nv, st.vCache[i])
+		st.vCache[i] = nv
+	}
+	ns := make([]float32, newCap)
+	copy(ns, st.scores)
+	st.scores = ns
+	st.cacheLen = newCap
+}
+
+// ---------------------------------------------------------------------------
+// Weight loading helpers
+// ---------------------------------------------------------------------------
+
+func mustMatrix(ws *weightStore, prefixes []string, suffix string, rows, cols int) (*tensor, error) {
+	t, name, err := mustWeight(ws, prefixes, suffix)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkMatrix(t, name, rows, cols); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+func mustVector(ws *weightStore, prefixes []string, suffix string, n int) ([]float32, error) {
+	t, name, err := mustWeight(ws, prefixes, suffix)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkVector(t, name, n); err != nil {
+		return nil, err
+	}
+	v, err := toFloat32Vec(t, name)
+	if err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+func optionalVector(ws *weightStore, prefixes []string, suffix string, n int) ([]float32, error) {
+	t, name, ok := pickTensor(ws, prefixes, suffix)
+	if !ok {
+		return nil, nil
+	}
+	if err := checkVector(t, name, n); err != nil {
+		return nil, err
+	}
+	v, err := toFloat32Vec(t, name)
+	if err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+// ---------------------------------------------------------------------------
+// Dense transformer: Qwen2 / Qwen2.5, Llama 3, Qwen3
+// ---------------------------------------------------------------------------
+
+func init() {
+	registerArchitecture("qwen2", buildDenseModel)
+	registerArchitecture("llama", buildDenseModel)
+	registerArchitecture("qwen3", buildDenseModel)
+}
+
+func buildDenseModel(cfg *modelConfig, ws *weightStore) (causalModel, error) {
+	return newDenseModel(cfg, ws)
+}
+
+type denseLayer struct {
+	inputNorm    []float32
+	postAttnNorm []float32
+
+	qW, kW, vW, oW *tensor
+	qB, kB, vB     []float32 // optional (Qwen2)
+	qNorm, kNorm   []float32 // Qwen3 QK-norm
+
+	gateW, upW, downW *tensor
+
+	isSliding bool
+	window    int
+}
+
+type denseModel struct {
+	cfg *modelConfig
+
+	embed  *tensor
+	lmHead *tensor // nil means tied to embed
+	norm   []float32
+	layers []denseLayer
+
+	hidden, inter, vocab, maxPos int
+	headDim, numHeads, numKV     int
+	qDim, kvDim, ropeDim         int
+
+	ropeInv       []float64
+	ropeAttnScale float32
+	normEps       float32
+	attnScale     float32
+	qkNorm        bool
+	act           string
+	finalSoftcap  float32
+	embedScale    float32
+}
+
+func newDenseModel(cfg *modelConfig, ws *weightStore) (*denseModel, error) {
+	m := &denseModel{cfg: cfg}
+	prefixes := []string{"model."}
+	hidden := cfg.HiddenSize
+	inter := cfg.IntermediateSize
+	headDim := cfg.HeadDim
+	numHeads := cfg.NumHeads
+	numKV := cfg.NumKVHeads
+	qDim := numHeads * headDim
+	kvDim := numKV * headDim
+	ropeDim := int(float64(headDim) * cfg.PartialRotaryFactor)
+	m.hidden, m.inter, m.vocab, m.maxPos = hidden, inter, cfg.VocabSize, cfg.MaxPosition
+	m.headDim, m.numHeads, m.numKV = headDim, numHeads, numKV
+	m.qDim, m.kvDim, m.ropeDim = qDim, kvDim, ropeDim
+	m.normEps = float32(cfg.RMSNormEps)
+	m.attnScale = float32(1.0 / math.Sqrt(float64(headDim)))
+	m.act = cfg.HiddenAct
+	m.finalSoftcap = float32(cfg.FinalLogitSoftcap)
+	m.embedScale = 1.0
+	m.qkNorm = cfg.ModelType == "qwen3"
+
+	inv, ropeScale, err := computeRopeInvFreq(cfg.RopeTheta, ropeDim, cfg.RopeScaling, cfg.MaxPosition)
+	if err != nil {
+		return nil, err
+	}
+	m.ropeInv = inv
+	m.ropeAttnScale = ropeScale
+
+	embed, name, err := mustWeight(ws, prefixes, "embed_tokens.weight")
+	if err != nil {
+		return nil, err
+	}
+	if err := checkMatrix(embed, name, cfg.VocabSize, hidden); err != nil {
+		return nil, err
+	}
+	m.embed = embed
+
+	if lm, lmName, ok := pickTensor(ws, []string{""}, "lm_head.weight"); ok {
+		if err := checkMatrix(lm, lmName, cfg.VocabSize, hidden); err != nil {
+			return nil, err
+		}
+		m.lmHead = lm
+	} else if !cfg.TieWordEmbeddings {
+		return nil, fmt.Errorf("missing model weight: expected lm_head.weight (tie_word_embeddings is false)")
+	}
+
+	m.norm, err = mustVector(ws, prefixes, "norm.weight", hidden)
+	if err != nil {
+		return nil, err
+	}
+
+	m.layers = make([]denseLayer, cfg.NumLayers)
+	for i := 0; i < cfg.NumLayers; i++ {
+		p := fmt.Sprintf("layers.%d.", i)
+		l := &m.layers[i]
+		if l.inputNorm, err = mustVector(ws, prefixes, p+"input_layernorm.weight", hidden); err != nil {
+			return nil, err
+		}
+		if l.postAttnNorm, err = mustVector(ws, prefixes, p+"post_attention_layernorm.weight", hidden); err != nil {
+			return nil, err
+		}
+		if l.qW, err = mustMatrix(ws, prefixes, p+"self_attn.q_proj.weight", qDim, hidden); err != nil {
+			return nil, err
+		}
+		if l.kW, err = mustMatrix(ws, prefixes, p+"self_attn.k_proj.weight", kvDim, hidden); err != nil {
+			return nil, err
+		}
+		if l.vW, err = mustMatrix(ws, prefixes, p+"self_attn.v_proj.weight", kvDim, hidden); err != nil {
+			return nil, err
+		}
+		if l.oW, err = mustMatrix(ws, prefixes, p+"self_attn.o_proj.weight", hidden, qDim); err != nil {
+			return nil, err
+		}
+		if cfg.AttentionBias {
+			if l.qB, err = optionalVector(ws, prefixes, p+"self_attn.q_proj.bias", qDim); err != nil {
+				return nil, err
+			}
+			if l.kB, err = optionalVector(ws, prefixes, p+"self_attn.k_proj.bias", kvDim); err != nil {
+				return nil, err
+			}
+			if l.vB, err = optionalVector(ws, prefixes, p+"self_attn.v_proj.bias", kvDim); err != nil {
+				return nil, err
+			}
+		}
+		if m.qkNorm {
+			if l.qNorm, err = mustVector(ws, prefixes, p+"self_attn.q_norm.weight", headDim); err != nil {
+				return nil, err
+			}
+			if l.kNorm, err = mustVector(ws, prefixes, p+"self_attn.k_norm.weight", headDim); err != nil {
+				return nil, err
+			}
+		}
+		if l.gateW, err = mustMatrix(ws, prefixes, p+"mlp.gate_proj.weight", inter, hidden); err != nil {
+			return nil, err
+		}
+		if l.upW, err = mustMatrix(ws, prefixes, p+"mlp.up_proj.weight", inter, hidden); err != nil {
+			return nil, err
+		}
+		if l.downW, err = mustMatrix(ws, prefixes, p+"mlp.down_proj.weight", hidden, inter); err != nil {
+			return nil, err
+		}
+		// Qwen3 is the only dense family here that implements sliding-window
+		// attention (Qwen2/Llama ignore the config flags).
+		if cfg.ModelType == "qwen3" && cfg.UseSlidingWindow && cfg.SlidingWindow > 0 && i >= cfg.MaxWindowLayers {
+			l.isSliding = true
+			l.window = cfg.SlidingWindow
+		}
+	}
+	return m, nil
+}
+
+func (m *denseModel) vocabSize() int   { return m.vocab }
+func (m *denseModel) maxPosition() int { return m.maxPos }
+
+func (m *denseModel) newRunState(cacheLen int) *runState {
+	return newBaseRunState(cacheLen, m.hidden, m.inter, m.qDim, m.kvDim, len(m.layers))
+}
+
+func (m *denseModel) forwardToken(tokenID, pos int, st *runState) {
+	st.ensureKV(pos)
+	m.embed.copyRowTo(tokenID, st.x, m.embedScale)
+	for li := range m.layers {
+		l := &m.layers[li]
+		rmsNorm(st.x, l.inputNorm, st.xn, m.normEps, false)
+
+		// Queries.
+		l.qW.matvec(st.xn, st.q)
+		addBias(st.q, l.qB)
+		if m.qkNorm {
+			rmsNormHeads(st.q, l.qNorm, m.numHeads, m.headDim, m.normEps, false)
+		}
+		applyRoPEHeads(st.q, m.numHeads, m.headDim, m.ropeDim, pos, m.ropeInv, m.ropeAttnScale)
+
+		// Keys and values are written directly into the KV cache.
+		kSlice := st.kCache[li][pos*m.kvDim : (pos+1)*m.kvDim]
+		l.kW.matvec(st.xn, kSlice)
+		addBias(kSlice, l.kB)
+		if m.qkNorm {
+			rmsNormHeads(kSlice, l.kNorm, m.numKV, m.headDim, m.normEps, false)
+		}
+		applyRoPEHeads(kSlice, m.numKV, m.headDim, m.ropeDim, pos, m.ropeInv, m.ropeAttnScale)
+
+		vSlice := st.vCache[li][pos*m.kvDim : (pos+1)*m.kvDim]
+		l.vW.matvec(st.xn, vSlice)
+		addBias(vSlice, l.vB)
+
+		window := 0
+		if l.isSliding {
+			window = l.window
+		}
+		attentionDecode(st.q, st.attn, st.kCache[li], st.vCache[li], m.numHeads, m.numKV, m.headDim, pos, window, m.attnScale, 0, st.scores)
+		l.oW.matvec(st.attn, st.xn)
+		addInPlace(st.x, st.xn)
+
+		// MLP (SwiGLU / GeGLU).
+		rmsNorm(st.x, l.postAttnNorm, st.xn, m.normEps, false)
+		l.gateW.matvec(st.xn, st.gate)
+		l.upW.matvec(st.xn, st.up)
+		applyActivation(st.gate, m.act)
+		mulInPlace(st.gate, st.gate, st.up)
+		l.downW.matvec(st.gate, st.xn)
+		addInPlace(st.x, st.xn)
+	}
+	rmsNorm(st.x, m.norm, st.x, m.normEps, false)
+}
+
+func (m *denseModel) logits(st *runState, out []float32) {
+	if m.lmHead != nil {
+		m.lmHead.matvec(st.x, out)
+	} else {
+		// Tied embeddings: the embedding matrix [vocab, hidden] is the lm_head.
+		m.embed.matvec(st.x, out)
+	}
+	if m.finalSoftcap > 0 {
+		cap := m.finalSoftcap
+		for i := range out {
+			out[i] = cap * float32(math.Tanh(float64(out[i]/cap)))
+		}
+	}
+}

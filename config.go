@@ -1,0 +1,480 @@
+package goformer
+
+import (
+	"encoding/json"
+	"fmt"
+	"math"
+	"strings"
+)
+
+// intOrSlice unmarshals a JSON value that may be a single integer, an array of
+// integers, or null.
+type intOrSlice []int
+
+func (s *intOrSlice) UnmarshalJSON(b []byte) error {
+	t := strings.TrimSpace(string(b))
+	if t == "" || t == "null" {
+		*s = nil
+		return nil
+	}
+	var one int
+	if err := json.Unmarshal(b, &one); err == nil {
+		*s = []int{one}
+		return nil
+	}
+	var many []int
+	if err := json.Unmarshal(b, &many); err != nil {
+		return err
+	}
+	*s = many
+	return nil
+}
+
+type ropeScaling struct {
+	Type                string
+	Factor              float64
+	OriginalMaxPosition int
+	OriginalExplicit    bool
+	LowFreqFactor       float64
+	HighFreqFactor      float64
+	BetaFast            float64
+	BetaSlow            float64
+	AttentionFactor     *float64
+	Mscale              *float64
+	MscaleAllDim        *float64
+}
+
+type rawRopeScaling struct {
+	RopeType                      string   `json:"rope_type"`
+	Type                          string   `json:"type"`
+	Factor                        *float64 `json:"factor"`
+	OriginalMaxPositionEmbeddings *int     `json:"original_max_position_embeddings"`
+	LowFreqFactor                 *float64 `json:"low_freq_factor"`
+	HighFreqFactor                *float64 `json:"high_freq_factor"`
+	BetaFast                      *float64 `json:"beta_fast"`
+	BetaSlow                      *float64 `json:"beta_slow"`
+	AttentionFactor               *float64 `json:"attention_factor"`
+	Mscale                        *float64 `json:"mscale"`
+	MscaleAllDim                  *float64 `json:"mscale_all_dim"`
+}
+
+func parseRopeScaling(raw json.RawMessage, maxPos int) (*ropeScaling, error) {
+	if isJSONNull(raw) {
+		return nil, nil
+	}
+	var rr rawRopeScaling
+	if err := json.Unmarshal(raw, &rr); err != nil {
+		return nil, fmt.Errorf("parse rope_scaling: %w", err)
+	}
+	typ := rr.RopeType
+	if typ == "" {
+		typ = rr.Type
+	}
+	if typ == "" || typ == "default" {
+		return nil, nil
+	}
+	if rr.Factor == nil {
+		return nil, fmt.Errorf("rope_scaling type %q requires a factor", typ)
+	}
+	rs := &ropeScaling{
+		Type:                typ,
+		Factor:              *rr.Factor,
+		OriginalMaxPosition: maxPos,
+		LowFreqFactor:       1.0,
+		HighFreqFactor:      4.0,
+		BetaFast:            32.0,
+		BetaSlow:            1.0,
+		AttentionFactor:     rr.AttentionFactor,
+		Mscale:              rr.Mscale,
+		MscaleAllDim:        rr.MscaleAllDim,
+	}
+	if rr.OriginalMaxPositionEmbeddings != nil {
+		rs.OriginalMaxPosition = *rr.OriginalMaxPositionEmbeddings
+		rs.OriginalExplicit = true
+	}
+	if rr.LowFreqFactor != nil {
+		rs.LowFreqFactor = *rr.LowFreqFactor
+	}
+	if rr.HighFreqFactor != nil {
+		rs.HighFreqFactor = *rr.HighFreqFactor
+	}
+	if rr.BetaFast != nil {
+		rs.BetaFast = *rr.BetaFast
+	}
+	if rr.BetaSlow != nil {
+		rs.BetaSlow = *rr.BetaSlow
+	}
+	switch typ {
+	case "linear", "llama3", "yarn":
+		return rs, nil
+	default:
+		return nil, fmt.Errorf("unsupported rope_scaling type %q (supported: linear, llama3, yarn)", typ)
+	}
+}
+
+type rawModelConfig struct {
+	Architectures         []string        `json:"architectures"`
+	ModelType             string          `json:"model_type"`
+	HiddenSize            int             `json:"hidden_size"`
+	IntermediateSize      int             `json:"intermediate_size"`
+	NumHiddenLayers       int             `json:"num_hidden_layers"`
+	NumAttentionHeads     int             `json:"num_attention_heads"`
+	NumKeyValueHeads      *int            `json:"num_key_value_heads"`
+	HeadDim               *int            `json:"head_dim"`
+	VocabSize             int             `json:"vocab_size"`
+	MaxPositionEmbeddings *int            `json:"max_position_embeddings"`
+	RMSNormEps            *float64        `json:"rms_norm_eps"`
+	RopeTheta             *float64        `json:"rope_theta"`
+	RopeScaling           json.RawMessage `json:"rope_scaling"`
+	RopeLocalBaseFreq     *float64        `json:"rope_local_base_freq"`
+	PartialRotaryFactor   *float64        `json:"partial_rotary_factor"`
+	SlidingWindow         *int            `json:"sliding_window"`
+	SlidingWindowPattern  *int            `json:"sliding_window_pattern"`
+	UseSlidingWindow      bool            `json:"use_sliding_window"`
+	MaxWindowLayers       *int            `json:"max_window_layers"`
+	TieWordEmbeddings     *bool           `json:"tie_word_embeddings"`
+	AttentionBias         *bool           `json:"attention_bias"`
+	HiddenAct             string          `json:"hidden_act"`
+	HiddenActivation      string          `json:"hidden_activation"`
+	AttnLogitSoftcapping  *float64        `json:"attn_logit_softcapping"`
+	FinalLogitSoftcapping *float64        `json:"final_logit_softcapping"`
+	QueryPreAttnScalar    *float64        `json:"query_pre_attn_scalar"`
+	BosTokenID            intOrSlice      `json:"bos_token_id"`
+	EosTokenID            intOrSlice      `json:"eos_token_id"`
+	PadTokenID            intOrSlice      `json:"pad_token_id"`
+	TextConfig            *rawModelConfig `json:"text_config"`
+}
+
+// modelConfig is the normalized configuration shared by all supported
+// architectures.
+type modelConfig struct {
+	Architecture         string
+	ModelType            string // qwen2, llama, qwen3, gemma2, gemma3
+	HiddenSize           int
+	IntermediateSize     int
+	NumLayers            int
+	NumHeads             int
+	NumKVHeads           int
+	HeadDim              int
+	VocabSize            int
+	MaxPosition          int
+	RMSNormEps           float64
+	RopeTheta            float64
+	RopeScaling          *ropeScaling
+	RopeLocalBaseFreq    float64
+	PartialRotaryFactor  float64
+	SlidingWindow        int
+	SlidingWindowPattern int
+	UseSlidingWindow     bool
+	MaxWindowLayers      int
+	TieWordEmbeddings    bool
+	AttentionBias        bool
+	HiddenAct            string
+	AttnLogitSoftcap     float64
+	FinalLogitSoftcap    float64
+	QueryPreAttnScalar   float64
+	EosTokenIDs          []int
+	BosTokenIDs          []int
+	PadTokenIDs          []int
+}
+
+func parseModelConfig(data []byte) (*modelConfig, error) {
+	var top rawModelConfig
+	if err := json.Unmarshal(data, &top); err != nil {
+		return nil, fmt.Errorf("parse config.json: %w", err)
+	}
+	raw := top
+	if top.TextConfig != nil {
+		// Multimodal configs (e.g. Gemma 3 4B+): the language model settings
+		// live under text_config, while architectures and token IDs are on the
+		// top-level config.
+		raw = *top.TextConfig
+		raw.Architectures = top.Architectures
+		if raw.ModelType == "" {
+			raw.ModelType = top.ModelType
+		}
+		if len(raw.EosTokenID) == 0 {
+			raw.EosTokenID = top.EosTokenID
+		}
+		if len(raw.BosTokenID) == 0 {
+			raw.BosTokenID = top.BosTokenID
+		}
+		if len(raw.PadTokenID) == 0 {
+			raw.PadTokenID = top.PadTokenID
+		}
+		if raw.TieWordEmbeddings == nil {
+			raw.TieWordEmbeddings = top.TieWordEmbeddings
+		}
+	}
+
+	arch := ""
+	if len(raw.Architectures) > 0 {
+		arch = raw.Architectures[0]
+	}
+	family := ""
+	switch arch {
+	case "Qwen2ForCausalLM":
+		family = "qwen2"
+	case "LlamaForCausalLM":
+		family = "llama"
+	case "Qwen3ForCausalLM":
+		family = "qwen3"
+	case "Gemma2ForCausalLM":
+		family = "gemma2"
+	case "Gemma3ForCausalLM", "Gemma3ForConditionalGeneration":
+		family = "gemma3"
+	}
+	if family == "" {
+		switch raw.ModelType {
+		case "qwen2":
+			family = "qwen2"
+		case "llama":
+			family = "llama"
+		case "qwen3":
+			family = "qwen3"
+		case "gemma2":
+			family = "gemma2"
+		case "gemma3", "gemma3_text":
+			family = "gemma3"
+		}
+	}
+	if family == "" {
+		if arch == "" {
+			arch = raw.ModelType
+		}
+		return nil, fmt.Errorf("unsupported model architecture %q (supported families: %s)", arch, supportedModelTypesString())
+	}
+
+	c := &modelConfig{
+		Architecture:        arch,
+		ModelType:           family,
+		HiddenSize:          raw.HiddenSize,
+		IntermediateSize:    raw.IntermediateSize,
+		NumLayers:           raw.NumHiddenLayers,
+		NumHeads:            raw.NumAttentionHeads,
+		VocabSize:           raw.VocabSize,
+		MaxPosition:         32768,
+		RMSNormEps:          1e-6,
+		RopeTheta:           10000,
+		RopeLocalBaseFreq:   10000,
+		PartialRotaryFactor: 1.0,
+		SlidingWindow:       0,
+		TieWordEmbeddings:   true,
+		HiddenAct:           "silu",
+	}
+	if raw.NumKeyValueHeads != nil {
+		c.NumKVHeads = *raw.NumKeyValueHeads
+	} else {
+		c.NumKVHeads = c.NumHeads
+	}
+	if raw.HeadDim != nil {
+		c.HeadDim = *raw.HeadDim
+	} else if c.NumHeads > 0 {
+		c.HeadDim = c.HiddenSize / c.NumHeads
+	}
+	if raw.MaxPositionEmbeddings != nil {
+		c.MaxPosition = *raw.MaxPositionEmbeddings
+	}
+	if raw.RMSNormEps != nil {
+		c.RMSNormEps = *raw.RMSNormEps
+	}
+	if raw.RopeTheta != nil {
+		c.RopeTheta = *raw.RopeTheta
+	}
+	if raw.RopeLocalBaseFreq != nil {
+		c.RopeLocalBaseFreq = *raw.RopeLocalBaseFreq
+	}
+	if raw.PartialRotaryFactor != nil {
+		c.PartialRotaryFactor = *raw.PartialRotaryFactor
+	}
+	if raw.SlidingWindow != nil {
+		c.SlidingWindow = *raw.SlidingWindow
+	}
+	c.UseSlidingWindow = raw.UseSlidingWindow
+	if raw.MaxWindowLayers != nil {
+		c.MaxWindowLayers = *raw.MaxWindowLayers
+	}
+	if raw.TieWordEmbeddings != nil {
+		c.TieWordEmbeddings = *raw.TieWordEmbeddings
+	}
+	if raw.AttentionBias != nil {
+		c.AttentionBias = *raw.AttentionBias
+	}
+	if raw.AttnLogitSoftcapping != nil {
+		c.AttnLogitSoftcap = *raw.AttnLogitSoftcapping
+	}
+	if raw.FinalLogitSoftcapping != nil {
+		c.FinalLogitSoftcap = *raw.FinalLogitSoftcapping
+	}
+	act := raw.HiddenActivation
+	if act == "" {
+		act = raw.HiddenAct
+	}
+	if act == "" {
+		if family == "gemma2" || family == "gemma3" {
+			act = "gelu_pytorch_tanh"
+		} else {
+			act = "silu"
+		}
+	}
+	c.HiddenAct = act
+	if raw.QueryPreAttnScalar != nil {
+		c.QueryPreAttnScalar = *raw.QueryPreAttnScalar
+	} else {
+		c.QueryPreAttnScalar = float64(c.HeadDim)
+	}
+	// Qwen2's attention implementation always uses bias on q/k/v projections.
+	if family == "qwen2" {
+		c.AttentionBias = true
+	}
+	if family == "gemma3" && raw.SlidingWindowPattern != nil {
+		c.SlidingWindowPattern = *raw.SlidingWindowPattern
+	} else if family == "gemma3" {
+		c.SlidingWindowPattern = 6
+	}
+	if family == "gemma2" {
+		c.SlidingWindowPattern = 2
+	}
+	if family == "gemma2" || family == "gemma3" {
+		if raw.TieWordEmbeddings == nil {
+			c.TieWordEmbeddings = true
+		}
+	}
+	c.EosTokenIDs = append([]int(nil), raw.EosTokenID...)
+	c.BosTokenIDs = append([]int(nil), raw.BosTokenID...)
+	c.PadTokenIDs = append([]int(nil), raw.PadTokenID...)
+
+	if c.HiddenSize <= 0 || c.IntermediateSize <= 0 || c.NumLayers <= 0 || c.NumHeads <= 0 || c.VocabSize <= 0 {
+		return nil, fmt.Errorf("invalid model config: missing required dimensions (hidden_size=%d, intermediate_size=%d, num_hidden_layers=%d, num_attention_heads=%d, vocab_size=%d)",
+			c.HiddenSize, c.IntermediateSize, c.NumLayers, c.NumHeads, c.VocabSize)
+	}
+	if c.NumKVHeads <= 0 || c.NumHeads%c.NumKVHeads != 0 {
+		return nil, fmt.Errorf("invalid model config: num_attention_heads (%d) must be divisible by num_key_value_heads (%d)", c.NumHeads, c.NumKVHeads)
+	}
+	if c.HeadDim <= 0 || c.HeadDim%2 != 0 {
+		return nil, fmt.Errorf("invalid model config: head_dim (%d) must be a positive even number", c.HeadDim)
+	}
+	ropeDim := int(float64(c.HeadDim) * c.PartialRotaryFactor)
+	if ropeDim <= 0 || ropeDim%2 != 0 {
+		return nil, fmt.Errorf("invalid model config: rotary dimension (%d) must be positive and even", ropeDim)
+	}
+	rs, err := parseRopeScaling(raw.RopeScaling, c.MaxPosition)
+	if err != nil {
+		return nil, err
+	}
+	c.RopeScaling = rs
+	return c, nil
+}
+
+// computeRopeInvFreq returns the inverse RoPE frequencies and attention scaling
+// factor following transformers' ROPE_INIT_FUNCTIONS.
+func computeRopeInvFreq(theta float64, dim int, scaling *ropeScaling, maxPos int) ([]float64, float32, error) {
+	half := dim / 2
+	inv := make([]float64, half)
+	// transformers computes inv_freq in float32; mirror that precision.
+	base := float32(theta)
+	for i := 0; i < half; i++ {
+		inv[i] = float64(float32(1.0 / math.Pow(float64(base), float64(2*i)/float64(dim))))
+	}
+	if scaling == nil {
+		return inv, 1.0, nil
+	}
+	const twoPi = 2 * math.Pi
+	switch scaling.Type {
+	case "linear":
+		if scaling.Factor <= 0 {
+			return nil, 0, fmt.Errorf("linear rope_scaling factor must be positive")
+		}
+		for i := range inv {
+			inv[i] /= scaling.Factor
+		}
+		return inv, 1.0, nil
+	case "llama3":
+		factor := scaling.Factor
+		lowFreqFactor := scaling.LowFreqFactor
+		highFreqFactor := scaling.HighFreqFactor
+		oldContext := float64(scaling.OriginalMaxPosition)
+		if factor <= 0 || lowFreqFactor <= 0 || highFreqFactor <= 0 || oldContext <= 0 {
+			return nil, 0, fmt.Errorf("invalid llama3 rope_scaling parameters")
+		}
+		lowFreqWavelen := oldContext / lowFreqFactor
+		highFreqWavelen := oldContext / highFreqFactor
+		for i := range inv {
+			wavelen := twoPi / inv[i]
+			switch {
+			case wavelen > lowFreqWavelen:
+				inv[i] = inv[i] / factor
+			case wavelen < highFreqWavelen:
+				// high frequency: unchanged
+			default:
+				smooth := (oldContext/wavelen - lowFreqFactor) / (highFreqFactor - lowFreqFactor)
+				inv[i] = (1-smooth)*inv[i]/factor + smooth*inv[i]
+			}
+		}
+		return inv, 1.0, nil
+	case "yarn":
+		orig := scaling.OriginalMaxPosition
+		if orig <= 0 {
+			orig = maxPos
+		}
+		factor := scaling.Factor
+		if scaling.OriginalExplicit && orig > 0 && maxPos > 0 {
+			// transformers uses max_position_embeddings / original_max_position_embeddings
+			// when original_max_position_embeddings is present in rope_scaling.
+			factor = float64(maxPos) / float64(orig)
+		}
+		mscale := 1.0
+		if scaling.Mscale != nil {
+			mscale = *scaling.Mscale
+		}
+		mscaleAllDim := 1.0
+		if scaling.MscaleAllDim != nil {
+			mscaleAllDim = *scaling.MscaleAllDim
+		}
+		getMscale := func(scale, m float64) float64 {
+			if scale <= 1 {
+				return 1.0
+			}
+			return 0.1*m*math.Log(scale) + 1.0
+		}
+		attnFactor := getMscale(factor, 1.0)
+		if scaling.AttentionFactor != nil {
+			attnFactor = *scaling.AttentionFactor
+		} else if scaling.Mscale != nil && scaling.MscaleAllDim != nil {
+			attnFactor = getMscale(factor, mscale) / getMscale(factor, mscaleAllDim)
+		}
+		findCorrectionDim := func(numRotations float64) float64 {
+			return (float64(dim) * math.Log(float64(orig)/(numRotations*twoPi))) / (2 * math.Log(theta))
+		}
+		low := math.Floor(findCorrectionDim(scaling.BetaFast))
+		high := math.Ceil(findCorrectionDim(scaling.BetaSlow))
+		if low < 0 {
+			low = 0
+		}
+		if high > float64(dim-1) {
+			high = float64(dim - 1)
+		}
+		if low == high {
+			high += 0.001
+		}
+		ramp := func(i int) float64 {
+			t := (float64(i) - low) / (high - low)
+			if t < 0 {
+				return 0
+			}
+			if t > 1 {
+				return 1
+			}
+			return t
+		}
+		extrap := append([]float64(nil), inv...)
+		for i := range inv {
+			interp := inv[i] / factor
+			extFactor := 1 - ramp(i)
+			inv[i] = interp*(1-extFactor) + extrap[i]*extFactor
+		}
+		return inv, float32(attnFactor), nil
+	default:
+		return nil, 0, fmt.Errorf("unsupported rope_scaling type %q", scaling.Type)
+	}
+}

@@ -1,0 +1,1114 @@
+package goformer
+
+import (
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
+)
+
+// ---------------------------------------------------------------------------
+// tokenizer.json structure
+// ---------------------------------------------------------------------------
+
+type addedTokenJSON struct {
+	ID         int    `json:"id"`
+	Content    string `json:"content"`
+	SingleWord bool   `json:"single_word"`
+	Lstrip     bool   `json:"lstrip"`
+	Rstrip     bool   `json:"rstrip"`
+	Normalized bool   `json:"normalized"`
+	Special    bool   `json:"special"`
+}
+
+type tokenizerFileJSON struct {
+	AddedTokens   []addedTokenJSON `json:"added_tokens"`
+	Normalizer    json.RawMessage  `json:"normalizer"`
+	PreTokenizer  json.RawMessage  `json:"pre_tokenizer"`
+	PostProcessor json.RawMessage  `json:"post_processor"`
+	Decoder       json.RawMessage  `json:"decoder"`
+	Model         json.RawMessage  `json:"model"`
+}
+
+type rawComponent struct {
+	Type          string            `json:"type"`
+	Normalizers   []json.RawMessage `json:"normalizers"`
+	Pretokenizers []json.RawMessage `json:"pretokenizers"`
+	Decoders      []json.RawMessage `json:"decoders"`
+	Processors    []json.RawMessage `json:"processors"`
+
+	Pattern json.RawMessage `json:"pattern"`
+	Content *string         `json:"content"`
+	Prepend *string         `json:"prepend"`
+
+	Behavior         string `json:"behavior"`
+	Invert           bool   `json:"invert"`
+	AddPrefixSpace   bool   `json:"add_prefix_space"`
+	UseRegex         bool   `json:"use_regex"`
+	TrimOffsets      bool   `json:"trim_offsets"`
+	IndividualDigits bool   `json:"individual_digits"`
+
+	Single        []postItemJSON              `json:"single"`
+	Pair          []postItemJSON              `json:"pair"`
+	SpecialTokens map[string]templateTokenRef `json:"special_tokens"`
+}
+
+type postItemJSON struct {
+	SpecialToken *struct {
+		ID string `json:"id"`
+	} `json:"SpecialToken"`
+	Sequence *struct {
+		ID string `json:"id"`
+	} `json:"Sequence"`
+}
+
+type templateTokenRef struct {
+	ID     string   `json:"id"`
+	IDs    []int    `json:"ids"`
+	Tokens []string `json:"tokens"`
+}
+
+type patternJSON struct {
+	String *string `json:"String"`
+	Regex  *string `json:"Regex"`
+}
+
+// ---------------------------------------------------------------------------
+// BPE model
+// ---------------------------------------------------------------------------
+
+type mergeInfo struct {
+	rank   int32
+	merged int32
+}
+
+type bpeModel struct {
+	vocab        map[string]int
+	merges       map[[2]int32]mergeInfo
+	byteFallback bool
+	fuseUnk      bool
+	ignoreMerges bool
+	unkToken     string
+	byteTokenIDs [256]int32
+}
+
+func parseBPEModel(raw json.RawMessage) (*bpeModel, error) {
+	var m struct {
+		Type         string            `json:"type"`
+		UnkToken     *string           `json:"unk_token"`
+		FuseUnk      bool              `json:"fuse_unk"`
+		ByteFallback bool              `json:"byte_fallback"`
+		IgnoreMerges bool              `json:"ignore_merges"`
+		Vocab        map[string]int    `json:"vocab"`
+		Merges       []json.RawMessage `json:"merges"`
+	}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, fmt.Errorf("parse model: %w", err)
+	}
+	if m.Type != "BPE" {
+		return nil, fmt.Errorf("unsupported tokenizer model type %q (only BPE is supported)", m.Type)
+	}
+	if len(m.Vocab) == 0 {
+		return nil, fmt.Errorf("BPE model has an empty vocabulary")
+	}
+	b := &bpeModel{
+		vocab:        m.Vocab,
+		merges:       make(map[[2]int32]mergeInfo),
+		byteFallback: m.ByteFallback,
+		fuseUnk:      m.FuseUnk,
+		ignoreMerges: m.IgnoreMerges,
+	}
+	if m.UnkToken != nil {
+		b.unkToken = *m.UnkToken
+	}
+	for i := 0; i < 256; i++ {
+		b.byteTokenIDs[i] = -1
+	}
+
+	for _, rawMerge := range m.Merges {
+		var a, c string
+		var pair [2]string
+		trimmed := strings.TrimSpace(string(rawMerge))
+		if strings.HasPrefix(trimmed, "[") {
+			if err := json.Unmarshal(rawMerge, &pair); err != nil {
+				return nil, fmt.Errorf("invalid merge entry %s: %w", trimmed, err)
+			}
+			a, c = pair[0], pair[1]
+		} else {
+			var s string
+			if err := json.Unmarshal(rawMerge, &s); err != nil {
+				return nil, fmt.Errorf("invalid merge entry %s: %w", trimmed, err)
+			}
+			var ok bool
+			a, c, ok = strings.Cut(s, " ")
+			if !ok {
+				return nil, fmt.Errorf("invalid merge entry %q: expected two tokens separated by a space", s)
+			}
+		}
+		idA, okA := b.vocab[a]
+		idB, okB := b.vocab[c]
+		idM, okM := b.vocab[a+c]
+		if !okA || !okB || !okM {
+			continue
+		}
+		key := [2]int32{int32(idA), int32(idB)}
+		if _, exists := b.merges[key]; !exists {
+			b.merges[key] = mergeInfo{rank: int32(len(b.merges)), merged: int32(idM)}
+		}
+	}
+
+	for i := 0; i < 256; i++ {
+		tok := fmt.Sprintf("<0x%02X>", i)
+		if id, ok := b.vocab[tok]; ok {
+			b.byteTokenIDs[i] = int32(id)
+		}
+	}
+	return b, nil
+}
+
+// tokenize applies the BPE model to one pre-tokenized piece and appends the
+// resulting token IDs to dst.
+func (b *bpeModel) tokenize(piece string, dst []int, unkID int) []int {
+	if piece == "" {
+		return dst
+	}
+	if b.ignoreMerges {
+		if id, ok := b.vocab[piece]; ok {
+			return append(dst, id)
+		}
+	}
+
+	// Initial symbols: one per Unicode code point. Unknown characters are
+	// either byte-fallback tokens or the unknown token.
+	syms := make([]int32, 0, utf8.RuneCountInString(piece))
+	for _, r := range piece {
+		if id, ok := b.vocab[string(r)]; ok {
+			syms = append(syms, int32(id))
+			continue
+		}
+		if b.byteFallback {
+			var buf [utf8.UTFMax]byte
+			n := utf8.EncodeRune(buf[:], r)
+			for _, by := range buf[:n] {
+				if id := b.byteTokenIDs[by]; id >= 0 {
+					syms = append(syms, id)
+				} else if b.unkToken != "" {
+					if id, ok := b.vocab[b.unkToken]; ok {
+						syms = append(syms, int32(id))
+					}
+				}
+			}
+			continue
+		}
+		if unkID >= 0 {
+			syms = append(syms, int32(unkID))
+		}
+	}
+	if len(syms) == 0 {
+		return dst
+	}
+
+	// Iteratively merge the lowest-rank adjacent pair.
+	for len(syms) >= 2 {
+		bestRank := int32(1<<31 - 1)
+		bestPos := -1
+		for i := 0; i+1 < len(syms); i++ {
+			if info, ok := b.merges[[2]int32{syms[i], syms[i+1]}]; ok {
+				if info.rank < bestRank {
+					bestRank = info.rank
+					bestPos = i
+				}
+			}
+		}
+		if bestPos < 0 {
+			break
+		}
+		pair := [2]int32{syms[bestPos], syms[bestPos+1]}
+		merged := b.merges[pair].merged
+		w := 0
+		for i := 0; i < len(syms); {
+			if i+1 < len(syms) && syms[i] == pair[0] && syms[i+1] == pair[1] {
+				syms[w] = merged
+				w++
+				i += 2
+			} else {
+				syms[w] = syms[i]
+				w++
+				i++
+			}
+		}
+		syms = syms[:w]
+	}
+	for _, id := range syms {
+		dst = append(dst, int(id))
+	}
+	return dst
+}
+
+// ---------------------------------------------------------------------------
+// Byte-level encoding (GPT-2 style bytes <-> unicode mapping)
+// ---------------------------------------------------------------------------
+
+var (
+	byteLevelEncodeTable [256]rune
+	byteLevelDecodeTable [512]int16
+)
+
+func init() {
+	var bs, cs []int
+	for i := 33; i <= 126; i++ {
+		bs = append(bs, i)
+		cs = append(cs, i)
+	}
+	for i := 161; i <= 172; i++ {
+		bs = append(bs, i)
+		cs = append(cs, i)
+	}
+	for i := 174; i <= 255; i++ {
+		bs = append(bs, i)
+		cs = append(cs, i)
+	}
+	var inBS [256]bool
+	for _, b := range bs {
+		inBS[b] = true
+	}
+	n := 0
+	for b := 0; b < 256; b++ {
+		if !inBS[b] {
+			bs = append(bs, b)
+			cs = append(cs, 256+n)
+			n++
+		}
+	}
+	for i := range byteLevelDecodeTable {
+		byteLevelDecodeTable[i] = -1
+	}
+	for i, b := range bs {
+		byteLevelEncodeTable[b] = rune(cs[i])
+		byteLevelDecodeTable[cs[i]] = int16(b)
+	}
+}
+
+func byteLevelEncode(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s) * 2)
+	for i := 0; i < len(s); i++ {
+		sb.WriteRune(byteLevelEncodeTable[s[i]])
+	}
+	return sb.String()
+}
+
+func byteLevelDecodeToken(tok string) []byte {
+	out := make([]byte, 0, len(tok))
+	for _, r := range tok {
+		if int(r) < len(byteLevelDecodeTable) && byteLevelDecodeTable[r] >= 0 {
+			out = append(out, byte(byteLevelDecodeTable[r]))
+		} else {
+			out = append(out, []byte(string(r))...)
+		}
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// Normalizers
+// ---------------------------------------------------------------------------
+
+type normalizer interface {
+	normalize(string) string
+}
+
+type normalizerFunc func(string) string
+
+func (f normalizerFunc) normalize(s string) string { return f(s) }
+
+func parseNormalizer(raw json.RawMessage) (normalizer, error) {
+	if isJSONNull(raw) {
+		return nil, nil
+	}
+	var c rawComponent
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, err
+	}
+	switch c.Type {
+	case "NFC":
+		return normalizerFunc(func(s string) string { return norm.NFC.String(s) }), nil
+	case "NFD":
+		return normalizerFunc(func(s string) string { return norm.NFD.String(s) }), nil
+	case "NFKC":
+		return normalizerFunc(func(s string) string { return norm.NFKC.String(s) }), nil
+	case "NFKD":
+		return normalizerFunc(func(s string) string { return norm.NFKD.String(s) }), nil
+	case "Lowercase":
+		return normalizerFunc(func(s string) string { return strings.ToLower(s) }), nil
+	case "Strip":
+		return normalizerFunc(func(s string) string { return strings.TrimSpace(s) }), nil
+	case "Prepend":
+		prepend := ""
+		if c.Prepend != nil {
+			prepend = *c.Prepend
+		}
+		return normalizerFunc(func(s string) string { return prepend + s }), nil
+	case "Replace":
+		pat, err := parsePattern(c.Pattern)
+		if err != nil {
+			return nil, fmt.Errorf("Replace normalizer: %w", err)
+		}
+		replacement := ""
+		if c.Content != nil {
+			replacement = *c.Content
+		}
+		return normalizerFunc(func(s string) string {
+			if pat.literal != nil {
+				return strings.ReplaceAll(s, *pat.literal, replacement)
+			}
+			return pat.re.ReplaceAllString(s, replacement)
+		}), nil
+	case "Sequence":
+		var stages []normalizer
+		for _, r := range c.Normalizers {
+			n, err := parseNormalizer(r)
+			if err != nil {
+				return nil, err
+			}
+			if n != nil {
+				stages = append(stages, n)
+			}
+		}
+		return normalizerFunc(func(s string) string {
+			for _, st := range stages {
+				s = st.normalize(s)
+			}
+			return s
+		}), nil
+	default:
+		return nil, fmt.Errorf("unsupported normalizer type %q", c.Type)
+	}
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	t := strings.TrimSpace(string(raw))
+	return t == "" || t == "null"
+}
+
+// ---------------------------------------------------------------------------
+// Patterns and pre-tokenizers
+// ---------------------------------------------------------------------------
+
+type patternSpec struct {
+	literal   *string
+	re        *regexp.Regexp
+	regexStr  string
+	gpt2Like  bool
+	maxDigits int
+}
+
+func parsePattern(raw json.RawMessage) (*patternSpec, error) {
+	var p patternJSON
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return nil, err
+	}
+	if p.String != nil {
+		if *p.String == "" {
+			return nil, fmt.Errorf("empty string pattern is not supported")
+		}
+		return &patternSpec{literal: p.String}, nil
+	}
+	if p.Regex != nil {
+		rs := *p.Regex
+		spec := &patternSpec{regexStr: rs}
+		if isGPT2LikePattern(rs) {
+			spec.gpt2Like = true
+			spec.maxDigits = 1
+			if strings.Contains(rs, `\p{N}{1,3}`) {
+				spec.maxDigits = 3
+			}
+			return spec, nil
+		}
+		re, err := regexp.Compile(rs)
+		if err != nil {
+			return nil, fmt.Errorf("compile regex %q: %w", rs, err)
+		}
+		spec.re = re
+		return spec, nil
+	}
+	return nil, fmt.Errorf("pattern must contain String or Regex")
+}
+
+func isGPT2LikePattern(rs string) bool {
+	return strings.Contains(rs, `\s+(?!\S)`) &&
+		strings.Contains(rs, `\p{L}`) &&
+		strings.Contains(rs, `[^\r\n\p{L}\p{N}]?\p{L}+`) &&
+		strings.Contains(rs, ` ?[^\s\p{L}\p{N}]+[\r\n]*`) &&
+		strings.Contains(rs, `\s*[\r\n]+`)
+}
+
+// findAll returns non-overlapping [start,end) byte spans of all matches.
+func (p *patternSpec) findAll(s string) [][2]int {
+	if p.literal != nil {
+		lit := *p.literal
+		var spans [][2]int
+		pos := 0
+		for pos <= len(s)-len(lit) {
+			idx := strings.Index(s[pos:], lit)
+			if idx < 0 {
+				break
+			}
+			start := pos + idx
+			spans = append(spans, [2]int{start, start + len(lit)})
+			pos = start + len(lit)
+		}
+		return spans
+	}
+	if p.gpt2Like {
+		return scanGPT2Like(s, p.maxDigits)
+	}
+	raw := p.re.FindAllStringIndex(s, -1)
+	spans := make([][2]int, len(raw))
+	for i, m := range raw {
+		spans[i] = [2]int{m[0], m[1]}
+	}
+	return spans
+}
+
+// scanGPT2Like implements the GPT-2 / Llama-3 style pre-tokenization regex
+// used by transformers tokenizers:
+//
+//	(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|
+//	 ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+//
+// Go's regexp (RE2) does not support negative lookahead, so the scanner below
+// reproduces the regex searching semantics by hand. maxDigits is the maximum
+// number of digits consumed by the digit branch (1 for Qwen, 3 for Llama 3).
+func scanGPT2Like(s string, maxDigits int) [][2]int {
+	var spans [][2]int
+	for i := 0; i < len(s); {
+		n := matchGPT2LikeAt(s, i, maxDigits)
+		if n > 0 {
+			spans = append(spans, [2]int{i, i + n})
+			i += n
+			continue
+		}
+		_, sz := utf8.DecodeRuneInString(s[i:])
+		if sz == 0 {
+			break
+		}
+		i += sz
+	}
+	return spans
+}
+
+func asciiFoldEqual(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
+func isLetterRune(r rune) bool { return unicode.IsLetter(r) }
+func isNumberRune(r rune) bool { return unicode.IsNumber(r) }
+func isSpaceRune(r rune) bool  { return unicode.IsSpace(r) }
+func isOtherRune(r rune) bool {
+	return !isSpaceRune(r) && !isLetterRune(r) && !isNumberRune(r)
+}
+
+func matchGPT2LikeAt(s string, i, maxDigits int) int {
+	r, sz := utf8.DecodeRuneInString(s[i:])
+	if sz == 0 {
+		return 0
+	}
+
+	// 1. (?i:'s|'t|'re|'ve|'m|'ll|'d)
+	if r == '\'' {
+		rest := s[i+1:]
+		for _, c := range []string{"s", "t", "re", "ve", "m", "ll", "d"} {
+			if len(rest) >= len(c) && asciiFoldEqual(rest[:len(c)], c) {
+				return 1 + len(c)
+			}
+		}
+	}
+
+	// 2. [^\r\n\p{L}\p{N}]?\p{L}+
+	if isLetterRune(r) {
+		j := i
+		for j < len(s) {
+			rj, szj := utf8.DecodeRuneInString(s[j:])
+			if !isLetterRune(rj) {
+				break
+			}
+			j += szj
+		}
+		return j - i
+	}
+	if r != '\r' && r != '\n' && !isNumberRune(r) {
+		r2, sz2 := utf8.DecodeRuneInString(s[i+sz:])
+		if sz2 > 0 && isLetterRune(r2) {
+			j := i + sz
+			for j < len(s) {
+				rj, szj := utf8.DecodeRuneInString(s[j:])
+				if !isLetterRune(rj) {
+					break
+				}
+				j += szj
+			}
+			return j - i
+		}
+	}
+
+	// 3. \p{N}{1,maxDigits}
+	if isNumberRune(r) {
+		j := i
+		count := 0
+		for j < len(s) && count < maxDigits {
+			rj, szj := utf8.DecodeRuneInString(s[j:])
+			if !isNumberRune(rj) {
+				break
+			}
+			j += szj
+			count++
+		}
+		return j - i
+	}
+
+	// 4.  ?[^\s\p{L}\p{N}]+[\r\n]*
+	otherStart := -1
+	if isOtherRune(r) {
+		otherStart = i
+	} else if r == ' ' {
+		r2, sz2 := utf8.DecodeRuneInString(s[i+sz:])
+		if sz2 > 0 && isOtherRune(r2) {
+			otherStart = i + sz
+		}
+	}
+	if otherStart >= 0 {
+		j := otherStart
+		for j < len(s) {
+			rj, szj := utf8.DecodeRuneInString(s[j:])
+			if !isOtherRune(rj) {
+				break
+			}
+			j += szj
+		}
+		for j < len(s) {
+			rj, szj := utf8.DecodeRuneInString(s[j:])
+			if rj != '\r' && rj != '\n' {
+				break
+			}
+			j += szj
+		}
+		return j - i
+	}
+
+	// 5. \s*[\r\n]+ : up to and including the last CR/LF in the whitespace run.
+	if isSpaceRune(r) {
+		j := i
+		lastNL := -1
+		for j < len(s) {
+			rj, szj := utf8.DecodeRuneInString(s[j:])
+			if !isSpaceRune(rj) {
+				break
+			}
+			j += szj
+			if rj == '\r' || rj == '\n' {
+				lastNL = j
+			}
+		}
+		if lastNL > i {
+			return lastNL - i
+		}
+		// 6. \s+(?!\S): whole run at end of string, otherwise all but the last rune.
+		if j == len(s) {
+			return j - i
+		}
+		lastStart := i
+		for k := i; k < j; {
+			_, szk := utf8.DecodeRuneInString(s[k:])
+			lastStart = k
+			k += szk
+		}
+		if lastStart > i {
+			return lastStart - i
+		}
+		// 7. \s+
+		return j - i
+	}
+
+	return 0
+}
+
+type preTokenizer interface {
+	preTokenize(string) []string
+}
+
+type preTokenizerFunc func(string) []string
+
+func (f preTokenizerFunc) preTokenize(s string) []string { return f(s) }
+
+type splitPreTokenizer struct {
+	pat      *patternSpec
+	behavior string
+}
+
+func (p *splitPreTokenizer) preTokenize(text string) []string {
+	matches := p.pat.findAll(text)
+	if len(matches) == 0 {
+		return []string{text}
+	}
+	out := make([]string, 0, len(matches)*2+1)
+	switch p.behavior {
+	case "Removed":
+		prev := 0
+		for _, m := range matches {
+			if m[0] > prev {
+				out = append(out, text[prev:m[0]])
+			}
+			prev = m[1]
+		}
+		if prev < len(text) {
+			out = append(out, text[prev:])
+		}
+	case "MergedWithPrevious":
+		prev := 0
+		for _, m := range matches {
+			gap := text[prev:m[0]]
+			piece := gap + text[m[0]:m[1]]
+			if piece != "" {
+				if gap == "" && len(out) > 0 {
+					out[len(out)-1] += piece
+				} else {
+					out = append(out, piece)
+				}
+			}
+			prev = m[1]
+		}
+		if prev < len(text) {
+			out = append(out, text[prev:])
+		}
+	case "MergedWithNext":
+		prev := 0
+		for idx, m := range matches {
+			if m[0] > prev {
+				out = append(out, text[prev:m[0]])
+			}
+			nextStart := len(text)
+			if idx+1 < len(matches) {
+				nextStart = matches[idx+1][0]
+			}
+			if seg := text[m[0]:nextStart]; seg != "" {
+				out = append(out, seg)
+			}
+			prev = nextStart
+		}
+		if prev < len(text) {
+			out = append(out, text[prev:])
+		}
+	default: // "Isolated"
+		prev := 0
+		for _, m := range matches {
+			if m[0] > prev {
+				out = append(out, text[prev:m[0]])
+			}
+			if m[1] > m[0] {
+				out = append(out, text[m[0]:m[1]])
+			}
+			prev = m[1]
+		}
+		if prev < len(text) {
+			out = append(out, text[prev:])
+		}
+	}
+	return out
+}
+
+type byteLevelPreTokenizer struct {
+	addPrefixSpace bool
+	useRegex       bool
+}
+
+func (p *byteLevelPreTokenizer) preTokenize(s string) []string {
+	if p.addPrefixSpace && !strings.HasPrefix(s, " ") {
+		s = " " + s
+	}
+	if p.useRegex {
+		// Older tokenizer.json files apply the original GPT-2 regex inside the
+		// ByteLevel pre-tokenizer (use_regex=true).
+		spans := scanGPT2Old(s)
+		out := make([]string, 0, len(spans))
+		for _, sp := range spans {
+			out = append(out, byteLevelEncode(s[sp[0]:sp[1]]))
+		}
+		return out
+	}
+	return []string{byteLevelEncode(s)}
+}
+
+// digitsPreTokenizer isolates digits (optionally one by one) from text, like
+// the "Digits" pre-tokenizer in Hugging Face tokenizers.
+type digitsPreTokenizer struct {
+	individual bool
+}
+
+func (p *digitsPreTokenizer) preTokenize(s string) []string {
+	var out []string
+	start := 0
+	i := 0
+	for i < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[i:])
+		if !unicode.IsNumber(r) {
+			i += sz
+			continue
+		}
+		if i > start {
+			out = append(out, s[start:i])
+		}
+		j := i
+		for j < len(s) {
+			rj, szj := utf8.DecodeRuneInString(s[j:])
+			if !unicode.IsNumber(rj) {
+				break
+			}
+			if p.individual && j > i {
+				break
+			}
+			j += szj
+		}
+		out = append(out, s[i:j])
+		i = j
+		start = j
+	}
+	if start < len(s) {
+		out = append(out, s[start:])
+	}
+	return out
+}
+
+// scanGPT2Old scans text with the original GPT-2 pre-tokenization regex:
+//
+//	's|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+
+func scanGPT2Old(s string) [][2]int {
+	var spans [][2]int
+	for i := 0; i < len(s); {
+		n := matchGPT2OldAt(s, i)
+		if n <= 0 {
+			_, sz := utf8.DecodeRuneInString(s[i:])
+			if sz == 0 {
+				break
+			}
+			spans = append(spans, [2]int{i, i + sz})
+			i += sz
+			continue
+		}
+		spans = append(spans, [2]int{i, i + n})
+		i += n
+	}
+	return spans
+}
+
+func matchGPT2OldAt(s string, i int) int {
+	r, sz := utf8.DecodeRuneInString(s[i:])
+	if sz == 0 {
+		return 0
+	}
+	if r == '\'' {
+		rest := s[i+1:]
+		for _, c := range []string{"s", "t", "re", "ve", "m", "ll", "d"} {
+			if strings.HasPrefix(rest, c) {
+				return 1 + len(c)
+			}
+		}
+	}
+	runWhile := func(start int, pred func(rune) bool) int {
+		j := start
+		for j < len(s) {
+			rj, szj := utf8.DecodeRuneInString(s[j:])
+			if !pred(rj) {
+				break
+			}
+			j += szj
+		}
+		return j
+	}
+	optionalSpaceThen := func(pred func(rune) bool) int {
+		if pred(r) {
+			return runWhile(i, pred) - i
+		}
+		if r == ' ' {
+			r2, sz2 := utf8.DecodeRuneInString(s[i+sz:])
+			if sz2 > 0 && pred(r2) {
+				return runWhile(i+sz, pred) - i
+			}
+		}
+		return -1
+	}
+	if n := optionalSpaceThen(isLetterRune); n > 0 {
+		return n
+	}
+	if n := optionalSpaceThen(isNumberRune); n > 0 {
+		return n
+	}
+	if n := optionalSpaceThen(isOtherRune); n > 0 {
+		return n
+	}
+	if isSpaceRune(r) {
+		j := runWhile(i, isSpaceRune)
+		if j == len(s) {
+			return j - i
+		}
+		lastStart := i
+		for k := i; k < j; {
+			_, szk := utf8.DecodeRuneInString(s[k:])
+			lastStart = k
+			k += szk
+		}
+		if lastStart > i {
+			return lastStart - i
+		}
+		return j - i
+	}
+	return 0
+}
+
+func parsePreTokenizer(raw json.RawMessage) (preTokenizer, error) {
+	if isJSONNull(raw) {
+		return nil, nil
+	}
+	var c rawComponent
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, err
+	}
+	switch c.Type {
+	case "Sequence":
+		var stages []preTokenizer
+		for _, r := range c.Pretokenizers {
+			st, err := parsePreTokenizer(r)
+			if err != nil {
+				return nil, err
+			}
+			if st != nil {
+				stages = append(stages, st)
+			}
+		}
+		return preTokenizerFunc(func(s string) []string {
+			pieces := []string{s}
+			for _, st := range stages {
+				next := make([]string, 0, len(pieces))
+				for _, p := range pieces {
+					if p == "" {
+						continue
+					}
+					next = append(next, st.preTokenize(p)...)
+				}
+				pieces = next
+			}
+			return pieces
+		}), nil
+	case "Split":
+		if c.Invert {
+			return nil, fmt.Errorf("Split pre-tokenizer with invert=true is not supported")
+		}
+		pat, err := parsePattern(c.Pattern)
+		if err != nil {
+			return nil, err
+		}
+		behavior := c.Behavior
+		if behavior == "" {
+			behavior = "Isolated"
+		}
+		return &splitPreTokenizer{pat: pat, behavior: behavior}, nil
+	case "ByteLevel":
+		return &byteLevelPreTokenizer{addPrefixSpace: c.AddPrefixSpace, useRegex: c.UseRegex}, nil
+	case "Digits":
+		return &digitsPreTokenizer{individual: c.IndividualDigits}, nil
+	default:
+		return nil, fmt.Errorf("unsupported pre-tokenizer type %q", c.Type)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Post-processors
+// ---------------------------------------------------------------------------
+
+type postProcessor interface {
+	process(ids []int) []int
+}
+
+type noopPostProcessor struct{}
+
+func (noopPostProcessor) process(ids []int) []int { return ids }
+
+type sequencePostProcessor []postProcessor
+
+func (s sequencePostProcessor) process(ids []int) []int {
+	for _, p := range s {
+		ids = p.process(ids)
+	}
+	return ids
+}
+
+type templatePostProcessor struct {
+	// single describes the output layout for a single sequence. Special token
+	// items carry fixed IDs; the sequence item is represented by nil.
+	items [][]int
+}
+
+func (p *templatePostProcessor) process(ids []int) []int {
+	total := len(ids)
+	for _, it := range p.items {
+		total += len(it)
+	}
+	out := make([]int, 0, total)
+	for _, it := range p.items {
+		if it == nil {
+			out = append(out, ids...)
+		} else {
+			out = append(out, it...)
+		}
+	}
+	return out
+}
+
+func parsePostProcessor(raw json.RawMessage) (postProcessor, error) {
+	if isJSONNull(raw) {
+		return nil, nil
+	}
+	var c rawComponent
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, err
+	}
+	switch c.Type {
+	case "ByteLevel":
+		// The ByteLevel post-processor only computes offsets/trimming; it
+		// does not change token IDs.
+		return noopPostProcessor{}, nil
+	case "Sequence":
+		var procs []postProcessor
+		for _, r := range c.Processors {
+			p, err := parsePostProcessor(r)
+			if err != nil {
+				return nil, err
+			}
+			if p != nil {
+				procs = append(procs, p)
+			}
+		}
+		return sequencePostProcessor(procs), nil
+	case "TemplateProcessing":
+		tp := &templatePostProcessor{}
+		for _, item := range c.Single {
+			switch {
+			case item.SpecialToken != nil:
+				ref, ok := c.SpecialTokens[item.SpecialToken.ID]
+				if !ok {
+					return nil, fmt.Errorf("TemplateProcessing references unknown special token %q", item.SpecialToken.ID)
+				}
+				tp.items = append(tp.items, append([]int(nil), ref.IDs...))
+			case item.Sequence != nil:
+				tp.items = append(tp.items, nil)
+			}
+		}
+		if len(tp.items) == 0 {
+			tp.items = [][]int{nil}
+		}
+		return tp, nil
+	default:
+		return nil, fmt.Errorf("unsupported post-processor type %q", c.Type)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Decoders
+// ---------------------------------------------------------------------------
+
+type tokenDecoder interface {
+	decodeToken(tok string) []byte
+}
+
+type decoderFunc func(string) []byte
+
+func (f decoderFunc) decodeToken(tok string) []byte { return f(tok) }
+
+func parseDecoder(raw json.RawMessage) (tokenDecoder, error) {
+	if isJSONNull(raw) {
+		return nil, nil
+	}
+	var c rawComponent
+	if err := json.Unmarshal(raw, &c); err != nil {
+		return nil, err
+	}
+	switch c.Type {
+	case "ByteLevel":
+		return decoderFunc(func(tok string) []byte { return byteLevelDecodeToken(tok) }), nil
+	case "Replace":
+		pat, err := parsePattern(c.Pattern)
+		if err != nil {
+			return nil, err
+		}
+		content := ""
+		if c.Content != nil {
+			content = *c.Content
+		}
+		return decoderFunc(func(tok string) []byte {
+			if pat.literal != nil {
+				return []byte(strings.ReplaceAll(tok, *pat.literal, content))
+			}
+			return []byte(pat.re.ReplaceAllString(tok, content))
+		}), nil
+	case "ByteFallback":
+		return decoderFunc(func(tok string) []byte {
+			if b, ok := parseByteFallbackToken(tok); ok {
+				return []byte{b}
+			}
+			return []byte(tok)
+		}), nil
+	case "Fuse":
+		return decoderFunc(func(tok string) []byte { return []byte(tok) }), nil
+	case "Sequence":
+		var stages []tokenDecoder
+		for _, r := range c.Decoders {
+			st, err := parseDecoder(r)
+			if err != nil {
+				return nil, err
+			}
+			if st != nil {
+				stages = append(stages, st)
+			}
+		}
+		return decoderFunc(func(tok string) []byte {
+			b := []byte(tok)
+			for _, st := range stages {
+				b = st.decodeToken(string(b))
+			}
+			return b
+		}), nil
+	default:
+		return nil, fmt.Errorf("unsupported decoder type %q", c.Type)
+	}
+}
+
+func parseByteFallbackToken(tok string) (byte, bool) {
+	if len(tok) != 6 || !strings.HasPrefix(tok, "<0x") || tok[5] != '>' {
+		return 0, false
+	}
+	v, err := strconv.ParseUint(tok[3:5], 16, 8)
+	if err != nil {
+		return 0, false
+	}
+	return byte(v), true
+}

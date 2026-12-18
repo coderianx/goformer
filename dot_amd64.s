@@ -1,0 +1,80 @@
+//go:build amd64
+
+#include "textflag.h"
+
+// func dotBF16AVX2(w []uint16, x []float32) float32
+TEXT ·dotBF16AVX2(SB), NOSPLIT, $0-52
+	MOVQ w_base+0(FP), SI
+	MOVQ x_base+24(FP), DI
+	MOVQ w_len+8(FP), CX
+
+	VXORPS Y0, Y0, Y0
+	VXORPS Y1, Y1, Y1
+	VXORPS Y2, Y2, Y2
+	VXORPS Y3, Y3, Y3
+
+loop32:
+	CMPQ CX, $32
+	JL   tail8
+
+	VPMOVZXWD (SI), Y4
+	VPSLLD    $16, Y4, Y4
+	VFMADD231PS (DI), Y4, Y0
+
+	VPMOVZXWD 16(SI), Y5
+	VPSLLD    $16, Y5, Y5
+	VFMADD231PS 32(DI), Y5, Y1
+
+	VPMOVZXWD 32(SI), Y6
+	VPSLLD    $16, Y6, Y6
+	VFMADD231PS 64(DI), Y6, Y2
+
+	VPMOVZXWD 48(SI), Y7
+	VPSLLD    $16, Y7, Y7
+	VFMADD231PS 96(DI), Y7, Y3
+
+	ADDQ $64, SI
+	ADDQ $128, DI
+	SUBQ $32, CX
+	JMP  loop32
+
+tail8:
+	CMPQ CX, $8
+	JL   combine
+
+	VPMOVZXWD (SI), Y4
+	VPSLLD    $16, Y4, Y4
+	VFMADD231PS (DI), Y4, Y0
+
+	ADDQ $16, SI
+	ADDQ $32, DI
+	SUBQ $8, CX
+	JMP  tail8
+
+combine:
+	VADDPS Y1, Y0, Y0
+	VADDPS Y3, Y2, Y2
+	VADDPS Y2, Y0, Y0
+	VEXTRACTF128 $1, Y0, X1
+	VADDPS  X1, X0, X0
+	VHADDPS X0, X0, X0
+	VHADDPS X0, X0, X0
+	VZEROUPPER
+
+	CMPQ CX, $0
+	JE   done
+
+scalar:
+	MOVWQZX (SI), AX
+	SHLL    $16, AX
+	MOVL    AX, X2
+	MULSS   (DI), X2
+	ADDSS   X2, X0
+	ADDQ    $2, SI
+	ADDQ    $4, DI
+	DECQ    CX
+	JNE     scalar
+
+done:
+	MOVSS X0, ret+48(FP)
+	RET

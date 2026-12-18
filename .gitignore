@@ -1,0 +1,40 @@
+# Build output
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+*.so
+*.dylib
+*.dll
+
+# Test and profiling artifacts
+coverage.*
+*.prof
+*.pprof
+
+# Model weights, caches and local model directories
+/models/
+*.safetensors
+*.gguf
+*.ggml
+*.pt
+*.pth
+*.onnx
+.cache/
+goformer-cache/
+
+# Environment files (may contain HF tokens)
+.env
+.env.*
+
+# Editors and IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Operating system files
+.DS_Store
+Thumbs.db
