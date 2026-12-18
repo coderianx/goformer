@@ -26,6 +26,7 @@ type ifNode struct {
 type forNode struct {
 	varNames []string
 	iter     exprNode
+	cond     exprNode // optional loop filter: for x in seq if cond
 	body     []tmplNode
 	elseBody []tmplNode
 }
@@ -214,12 +215,26 @@ func (p *tmplParser) parseFor() (*forNode, error) {
 		}
 		vars = append(vars, v)
 	}
-	iter, err := parseExpression(iterPart)
+	var iterExprStr, condStr string
+	if before, after, ok := splitTopLevelIf(iterPart); ok {
+		iterExprStr = strings.TrimSpace(before)
+		condStr = strings.TrimSpace(after)
+	} else {
+		iterExprStr = iterPart
+	}
+	iter, err := parseExpression(iterExprStr)
 	if err != nil {
 		return nil, fmt.Errorf("line %d: for iterable: %w", line, err)
 	}
+	var cond exprNode
+	if condStr != "" {
+		cond, err = parseExpression(condStr)
+		if err != nil {
+			return nil, fmt.Errorf("line %d: for filter: %w", line, err)
+		}
+	}
 	p.pos++
-	node := &forNode{varNames: vars, iter: iter}
+	node := &forNode{varNames: vars, iter: iter, cond: cond}
 	body, stop, err := p.parseBlock([]string{"else", "endfor"})
 	if err != nil {
 		return nil, err
@@ -245,6 +260,38 @@ func (p *tmplParser) parseFor() (*forNode, error) {
 		node.elseBody = elseBody
 	}
 	return node, nil
+}
+
+// splitTopLevelIf splits a for-loop iterable and its optional filter condition
+// at the top-level " if " keyword (outside strings and brackets).
+func splitTopLevelIf(s string) (before, after string, ok bool) {
+	depth := 0
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"':
+			quote = c
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+		}
+		if depth == 0 && quote == 0 && strings.HasPrefix(s[i:], " if ") {
+			return s[:i], s[i+4:], true
+		}
+	}
+	return s, "", false
 }
 
 func (p *tmplParser) parseSet() (*setNode, error) {

@@ -35,14 +35,17 @@ type cudaDenseModel struct {
 	headDim, numHeads, numKV     int
 	qDim, kvDim, ropeDim         int
 
-	ropeInv       []float64
-	ropeAttnScale float32
-	normEps       float32
-	attnScale     float32
-	qkNorm        bool
-	act           string
-	finalSoftcap  float32
-	embedScale    float32
+	ropeInv           []float64
+	ropeAttnScale     float32
+	ropeInvLong       []float64
+	ropeAttnScaleLong float32
+	ropeSwitchAtPos   int
+	normEps           float32
+	attnScale         float32
+	qkNorm            bool
+	act               string
+	finalSoftcap      float32
+	embedScale        float32
 }
 
 func estimateDenseWeightBytes(m *denseModel) int64 {
@@ -67,26 +70,29 @@ func estimateDenseWeightBytes(m *denseModel) int64 {
 
 func newCUDADenseModel(m *denseModel, ctx *cudaContext) (*cudaDenseModel, error) {
 	cm := &cudaDenseModel{
-		ctx:           ctx,
-		cfg:           m.cfg,
-		hidden:        m.hidden,
-		inter:         m.inter,
-		vocab:         m.vocab,
-		maxPos:        m.maxPos,
-		headDim:       m.headDim,
-		numHeads:      m.numHeads,
-		numKV:         m.numKV,
-		qDim:          m.qDim,
-		kvDim:         m.kvDim,
-		ropeDim:       m.ropeDim,
-		ropeInv:       m.ropeInv,
-		ropeAttnScale: m.ropeAttnScale,
-		normEps:       m.normEps,
-		attnScale:     m.attnScale,
-		qkNorm:        m.qkNorm,
-		act:           m.act,
-		finalSoftcap:  m.finalSoftcap,
-		embedScale:    m.embedScale,
+		ctx:               ctx,
+		cfg:               m.cfg,
+		hidden:            m.hidden,
+		inter:             m.inter,
+		vocab:             m.vocab,
+		maxPos:            m.maxPos,
+		headDim:           m.headDim,
+		numHeads:          m.numHeads,
+		numKV:             m.numKV,
+		qDim:              m.qDim,
+		kvDim:             m.kvDim,
+		ropeDim:           m.ropeDim,
+		ropeInv:           m.ropeInv,
+		ropeAttnScale:     m.ropeAttnScale,
+		ropeInvLong:       m.ropeInvLong,
+		ropeAttnScaleLong: m.ropeAttnScaleLong,
+		ropeSwitchAtPos:   m.ropeSwitchAtPos,
+		normEps:           m.normEps,
+		attnScale:         m.attnScale,
+		qkNorm:            m.qkNorm,
+		act:               m.act,
+		finalSoftcap:      m.finalSoftcap,
+		embedScale:        m.embedScale,
 	}
 	pool := newCUDAPool(ctx)
 	cm.pool = pool
@@ -188,6 +194,15 @@ func (m *cudaDenseModel) newRunState(cacheLen int) (generationState, error) {
 	})
 }
 
+func (m *cudaDenseModel) ropeForSeqLen(seqLen int) ([]float64, float32) {
+	if m.ropeInvLong != nil && m.ropeSwitchAtPos > 0 && seqLen > m.ropeSwitchAtPos {
+		return m.ropeInvLong, m.ropeAttnScaleLong
+	}
+	return m.ropeInv, m.ropeAttnScale
+}
+
+func (m *cudaDenseModel) ropeSwitchAt() int { return m.ropeSwitchAtPos }
+
 func (m *cudaDenseModel) forwardToken(tokenID, pos int, st generationState) error {
 	s, ok := st.(*cudaRunState)
 	if !ok {
@@ -196,8 +211,9 @@ func (m *cudaDenseModel) forwardToken(tokenID, pos int, st generationState) erro
 	if s.closed {
 		return errors.New("goformer: generation state is closed")
 	}
+	inv, scale := m.ropeForSeqLen(pos + 1)
 	return m.ctx.withCtx(func() error {
-		return m.forwardChunk([]int{tokenID}, pos, s)
+		return m.forwardChunk([]int{tokenID}, pos, s, inv, scale)
 	})
 }
 
@@ -209,13 +225,17 @@ func (m *cudaDenseModel) forwardTokens(tokens []int, startPos int, st generation
 	if s.closed {
 		return errors.New("goformer: generation state is closed")
 	}
+	if len(tokens) == 0 {
+		return nil
+	}
+	inv, scale := m.ropeForSeqLen(startPos + len(tokens))
 	return m.ctx.withCtx(func() error {
 		for off := 0; off < len(tokens); off += cudaPrefillChunk {
 			end := off + cudaPrefillChunk
 			if end > len(tokens) {
 				end = len(tokens)
 			}
-			if err := m.forwardChunk(tokens[off:end], startPos+off, s); err != nil {
+			if err := m.forwardChunk(tokens[off:end], startPos+off, s, inv, scale); err != nil {
 				return err
 			}
 		}
@@ -225,7 +245,7 @@ func (m *cudaDenseModel) forwardTokens(tokens []int, startPos int, st generation
 
 // forwardChunk runs one forward pass for len(tokens) (1..cudaPrefillChunk)
 // tokens. Must be called inside withCtx.
-func (m *cudaDenseModel) forwardChunk(tokens []int, startPos int, s *cudaRunState) error {
+func (m *cudaDenseModel) forwardChunk(tokens []int, startPos int, s *cudaRunState, inv []float64, ropeScale float32) error {
 	C := len(tokens)
 	if C < 1 || C > cudaPrefillChunk {
 		return fmt.Errorf("cuda: invalid prefill chunk size %d", C)
@@ -245,7 +265,7 @@ func (m *cudaDenseModel) forwardChunk(tokens []int, startPos int, s *cudaRunStat
 			return err
 		}
 	}
-	if err := s.prepareRope(m.ropeInv, m.ropeAttnScale, startPos, C, s.cosDev, s.sinDev, s.cosCPU, s.sinCPU); err != nil {
+	if err := s.prepareRope(inv, ropeScale, startPos, C, s.cosDev, s.sinDev, s.cosCPU, s.sinCPU); err != nil {
 		return err
 	}
 

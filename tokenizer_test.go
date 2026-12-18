@@ -214,6 +214,227 @@ func TestGemmaStyleTokenizer(t *testing.T) {
 	}
 }
 
+// TestMistralStyleTokenizer exercises the SentencePiece-like components used
+// by Mistral checkpoints: Metaspace pre-tokenizer (prepend_scheme=first),
+// byte-fallback BPE and a Sequence decoder ending in Strip(" ", start=1).
+func TestMistralStyleTokenizer(t *testing.T) {
+	dir := t.TempDir()
+	vocab := map[string]int{
+		"<s>": 0, "</s>": 1, "<unk>": 2,
+		"▁": 3, "H": 4, "e": 5, "l": 6, "o": 7, "w": 8, "r": 9, "d": 10,
+		"<0xC3>": 11, "<0xBC>": 12,
+	}
+	tokJSON := map[string]any{
+		"version": "1.0",
+		"added_tokens": []map[string]any{
+			{"id": 0, "content": "<s>", "special": true, "lstrip": false, "rstrip": false, "normalized": false, "single_word": false},
+			{"id": 1, "content": "</s>", "special": true, "lstrip": false, "rstrip": false, "normalized": false, "single_word": false},
+			{"id": 2, "content": "<unk>", "special": true, "lstrip": false, "rstrip": false, "normalized": false, "single_word": false},
+		},
+		"normalizer": nil,
+		"pre_tokenizer": map[string]any{
+			"type":           "Metaspace",
+			"replacement":    "▁",
+			"prepend_scheme": "first",
+			"split":          false,
+		},
+		"post_processor": map[string]any{
+			"type": "TemplateProcessing",
+			"single": []any{
+				map[string]any{"SpecialToken": map[string]any{"id": "<s>", "type_id": 0}},
+				map[string]any{"Sequence": map[string]any{"id": "A", "type_id": 0}},
+			},
+			"special_tokens": map[string]any{
+				"<s>": map[string]any{"id": "<s>", "ids": []int{0}, "tokens": []string{"<s>"}},
+			},
+		},
+		"decoder": map[string]any{
+			"type": "Sequence",
+			"decoders": []any{
+				map[string]any{"type": "Replace", "pattern": map[string]any{"String": "▁"}, "content": " "},
+				map[string]any{"type": "ByteFallback"},
+				map[string]any{"type": "Fuse"},
+				map[string]any{"type": "Strip", "content": " ", "start": 1, "stop": 0},
+			},
+		},
+		"model": map[string]any{
+			"type":          "BPE",
+			"unk_token":     "<unk>",
+			"byte_fallback": true,
+			"vocab":         vocab,
+			"merges":        []any{},
+		},
+	}
+	writeJSON(t, dir+"/tokenizer.json", tokJSON)
+	writeJSON(t, dir+"/tokenizer_config.json", map[string]any{
+		"bos_token": "<s>", "eos_token": "</s>", "unk_token": "<unk>",
+		"clean_up_tokenization_spaces": false,
+	})
+	tok, err := LoadTokenizer(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	helloWorld := []int{3, 4, 5, 6, 6, 7, 3, 8, 7, 9, 6, 10} // ▁Hello▁world
+	if got := tok.Encode("Hello world", WithAddSpecialTokens(false)); !reflect.DeepEqual(got, helloWorld) {
+		t.Errorf("Encode(no special) = %v, want %v", got, helloWorld)
+	}
+	if got, want := tok.Encode("Hello world"), append([]int{0}, helloWorld...); !reflect.DeepEqual(got, want) {
+		t.Errorf("Encode = %v, want %v", got, want)
+	}
+	// Strip removes the leading ▁ space only when no special token leads.
+	wrap := func(ids []int) []int { return append(append([]int{0}, ids...), 1) }
+	if got, want := tok.Decode(wrap(helloWorld)), "<s> Hello world</s>"; got != want {
+		t.Errorf("Decode = %q, want %q", got, want)
+	}
+	if got, want := tok.Decode(wrap(helloWorld), WithSkipSpecialTokens(true)), "Hello world"; got != want {
+		t.Errorf("Decode(skip special) = %q, want %q", got, want)
+	}
+	// Byte fallback for a character outside the vocabulary.
+	if got, want := tok.Encode("ü", WithAddSpecialTokens(false)), []int{3, 11, 12}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Encode(ü) = %v, want %v", got, want)
+	}
+	if got := tok.Decode([]int{3, 11, 12}); got != "ü" {
+		t.Errorf("Decode(byte fallback) = %q, want ü", got)
+	}
+	// A normal chunk following an added token is not at the start of the
+	// input, so Metaspace prepend_scheme=first must not prepend a second ▁.
+	splitIDs := []int{3, 4, 5, 6, 6, 7, 3, 0, 8, 7, 9, 6, 10}
+	if got := tok.Encode("Hello <s>world", WithAddSpecialTokens(false)); !reflect.DeepEqual(got, splitIDs) {
+		t.Errorf("Encode after added token = %v, want %v", got, splitIDs)
+	}
+	if got, want := tok.Decode(splitIDs), "Hello <s>world"; got != want {
+		t.Errorf("Decode after added token = %q, want %q", got, want)
+	}
+	if got, want := tok.Decode(splitIDs, WithSkipSpecialTokens(true)), "Hello world"; got != want {
+		t.Errorf("Decode(skip special after added token) = %q, want %q", got, want)
+	}
+
+	// Incremental streaming decode must match Decode, including Strip and
+	// multi-byte UTF-8 held back across byte-fallback tokens.
+	for _, ids := range [][]int{wrap(helloWorld), splitIDs, {3, 11, 12}} {
+		for _, skip := range []bool{false, true} {
+			want := tok.Decode(ids, WithSkipSpecialTokens(skip))
+			sd := &textStreamDecoder{t: tok, skipSpecial: skip}
+			var got string
+			for _, id := range ids {
+				got += sd.add(id)
+			}
+			got += sd.flush()
+			if got != want {
+				t.Errorf("stream skip=%v ids=%v: got %q, want %q", skip, ids, got, want)
+			}
+		}
+	}
+}
+
+// TestTokenizerSplitInvertAndRegexp2Fallback covers cl100k/o200k-style
+// pre-tokenizers (Split with invert=true and behavior=Removed) and patterns
+// with lookahead that require the regexp2 fallback.
+func TestTokenizerSplitInvertAndRegexp2Fallback(t *testing.T) {
+	dir := t.TempDir()
+	tokJSON := map[string]any{
+		"version":      "1.0",
+		"added_tokens": []any{},
+		"normalizer":   nil,
+		"pre_tokenizer": map[string]any{
+			"type":     "Split",
+			"pattern":  map[string]any{"Regex": `[A-Za-z]+(?= )|[0-9]+`},
+			"behavior": "Removed",
+			"invert":   true,
+		},
+		"post_processor": nil,
+		"decoder":        nil,
+		"model": map[string]any{
+			"type":          "BPE",
+			"ignore_merges": true,
+			"vocab": map[string]int{
+				"foo": 0, "bar": 1, "123": 2, "baz": 3,
+				"f": 4, "o": 5, "b": 6, "a": 7, "r": 8, "1": 9, "2": 10, "3": 11,
+			},
+			"merges": []any{},
+		},
+	}
+	writeJSON(t, dir+"/tokenizer.json", tokJSON)
+	writeJSON(t, dir+"/tokenizer_config.json", map[string]any{})
+	tok, err := LoadTokenizer(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// "baz" is not followed by a space, so the lookahead pattern does not
+	// match it; gaps and non-matches are dropped by invert+Removed.
+	if got, want := tok.Encode("foo bar 123 baz", WithAddSpecialTokens(false)), []int{0, 1, 2}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Encode = %v, want %v", got, want)
+	}
+	if got := tok.Decode([]int{0, 1, 2}); got != "foobar123" {
+		t.Errorf("Decode = %q, want foobar123", got)
+	}
+
+	// Lookahead is not supported by Go's regexp (RE2): parsePattern must fall
+	// back to regexp2 and report byte spans.
+	pat, err := parsePattern(json.RawMessage(`{"Regex":"[A-Za-z]+(?= )"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pat.re2 == nil {
+		t.Fatal("lookahead pattern did not use regexp2 fallback")
+	}
+	if spans := pat.findAll("foo bar baz"); !reflect.DeepEqual(spans, [][2]int{{0, 3}, {4, 7}}) {
+		t.Errorf("lookahead findAll = %v, want [[0 3] [4 7]]", spans)
+	}
+
+	// Unsupported pre-tokenizer combinations are rejected.
+	for _, raw := range []string{
+		`{"type":"Split","pattern":{"Regex":"\\w+"},"behavior":"Isolated","invert":true}`,
+		`{"type":"Metaspace","split":true}`,
+	} {
+		if _, err := parsePreTokenizer(json.RawMessage(raw)); err == nil {
+			t.Errorf("parsePreTokenizer(%s) succeeded, want error", raw)
+		}
+	}
+}
+
+// TestStripDecoder checks the Strip decoder finalizer semantics directly.
+func TestStripDecoder(t *testing.T) {
+	res, err := parseDecoder(json.RawMessage(`{"type":"Strip","content":" ","start":1,"stop":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.finalize == nil || !res.strip || res.stripFrom != 1 || res.stripTo != 1 {
+		t.Fatalf("parsed Strip decoder = %+v", res)
+	}
+	if got, want := string(res.finalize([]byte("  hi  "))), " hi "; got != want {
+		t.Errorf("Strip(start=1,stop=1) = %q, want %q", got, want)
+	}
+	if got := string(res.finalize([]byte("hi"))); got != "hi" {
+		t.Errorf("Strip on unmatched bytes = %q, want hi", got)
+	}
+	res, err = parseDecoder(json.RawMessage(`{"type":"Strip","content":"ab","start":2,"stop":0}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(res.finalize([]byte("ababxab"))), "xab"; got != want {
+		t.Errorf("Strip(start=2,content=ab) = %q, want %q", got, want)
+	}
+	// Streaming decode must hold back a possible trailing Strip and emit it
+	// (stripped) only at flush.
+	tok := &Tokenizer{
+		idToToken:    []string{" ", "a", "b"},
+		stripContent: []byte(" "),
+		stripStart:   1,
+		stripStop:    1,
+	}
+	sd := &textStreamDecoder{t: tok}
+	var out string
+	for _, id := range []int{0, 1, 0, 2, 0} { // " a b "
+		out += sd.add(id)
+	}
+	out += sd.flush()
+	if want := "a b"; out != want {
+		t.Errorf("stream Strip(start=1,stop=1) = %q, want %q", out, want)
+	}
+}
+
 func TestBPEModelMergesAndFallback(t *testing.T) {
 	build := func(extra map[string]any, merges any) *bpeModel {
 		t.Helper()

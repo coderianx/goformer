@@ -113,6 +113,75 @@ func TestChatTemplateRendering(t *testing.T) {
 	}
 }
 
+func TestChatTemplateAttrAndLoopFilters(t *testing.T) {
+	msgs := []Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: "a"},
+		{Role: "assistant", Content: "b"},
+		{Role: "user", Content: "c"},
+	}
+	pairs := []any{
+		[]any{"a", 1.0},
+		[]any{"b", 3.0},
+		[]any{"c", 4.0},
+	}
+	cases := []struct {
+		name     string
+		template string
+		vars     map[string]any
+		want     string
+	}{
+		{
+			name:     "selectattr equalto and rejectattr",
+			template: `{{ messages|selectattr("role", "equalto", "user")|length }}|{{ messages|selectattr("role", "equalto", "user")|list|length }}|{{ messages|rejectattr("role", "equalto", "user")|length }}|{{ messages|selectattr("role", "eq", "assistant")|length }}|{{ messages|selectattr("role", "ne", "user")|length }}|{{ messages|rejectattr("content")|length }}`,
+			want:     "2|2|2|1|2|0",
+		},
+		{
+			name:     "selectattr missing attribute is undefined",
+			template: `{{ messages|selectattr("missing", "equalto", "x")|length }}|{{ messages|selectattr("role", "in", "user")|length }}`,
+			want:     "0|2",
+		},
+		{
+			name:     "loop filter and tuple unpacking",
+			template: `{% for k, v in pairs if v > 2 %}{{ k }}={{ v|int }};{% endfor %}|{% for k, v in pairs if v > 9 %}{{ k }}{% else %}none{% endfor %}`,
+			vars:     map[string]any{"pairs": pairs},
+			want:     "b=3;c=4;|none",
+		},
+		{
+			name:     "loop filter recomputes loop metadata",
+			template: `{% for k, v in pairs if v > 1 %}{{ loop.index }}:{{ k }}={{ v|int }}:{{ loop.last }};{% endfor %}`,
+			vars:     map[string]any{"pairs": pairs},
+			want:     "1:b=3:False;2:c=4:True;",
+		},
+		{
+			name:     "loop filter with simple condition",
+			template: `{% for n in nums if n > 1 and n < 4 %}{{ n }},{% endfor %}`,
+			vars:     map[string]any{"nums": []any{1.0, 2.0, 3.0, 4.0}},
+			want:     "2.0,3.0,",
+		},
+		{
+			name:     "unknown string and list attributes are undefined",
+			template: `{% if "abc".content is undefined and "abc".no_such is undefined and messages.nope is undefined %}ok{% endif %}|{{ "  Hi  ".strip() }}|{{ "abc".startswith("a") }}|{{ "abc".upper() }}|{{ messages.count(messages[1]) }}|{{ messages.index(messages[2]) }}`,
+			want:     "ok|Hi|True|ABC|1|2",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var opts []ChatTemplateOption
+			for k, v := range tc.vars {
+				opts = append(opts, WithTemplateVariable(k, v))
+			}
+			got, err := renderTemplateForTest(t, tc.template, msgs, opts...)
+			if err != nil {
+				t.Fatalf("render: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("rendered %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestChatTemplateToJSON(t *testing.T) {
 	obj := map[string]any{"a": 1, "b": []any{"x", true}}
 	out, err := renderTemplateForTest(t, `{{ obj | tojson }}`, nil, WithTemplateVariable("obj", obj))

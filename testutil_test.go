@@ -74,7 +74,7 @@ func writeJSON(t *testing.T, path string, v any) {
 
 const (
 	synthVocab  = 320
-	synthHidden = 24
+	synthHidden = 32
 	synthInter  = 48
 	synthLayers = 2
 	synthHeads  = 2
@@ -132,8 +132,9 @@ func writeSyntheticTokenizer(t *testing.T, dir string) {
 }
 
 // writeSyntheticModelDir creates a small but complete model directory for the
-// given architecture family ("qwen2", "llama", "qwen3", "gemma2" or
-// "gemma3cg") with deterministic random weights in the given safetensors dtype.
+// given architecture family ("qwen2", "llama", "qwen3", "gemma2", "gemma3cg",
+// "mistral" or "phi3") with deterministic random weights in the given
+// safetensors dtype.
 func writeSyntheticModelDir(t *testing.T, family, dtype string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -155,7 +156,7 @@ func writeSyntheticModelDir(t *testing.T, family, dtype string) string {
 
 	headDim := 12
 	isGemma := family == "gemma2" || family == "gemma3cg"
-	if family == "qwen3" || family == "gemma3cg" {
+	if family == "qwen3" || family == "gemma3cg" || family == "phi3" {
 		headDim = 16 // deliberately differs from hidden_size/num_attention_heads
 	}
 	qDim := synthHeads * headDim
@@ -186,22 +187,30 @@ func writeSyntheticModelDir(t *testing.T, family, dtype string) string {
 			add(p+"pre_feedforward_layernorm.weight", []int{synthHidden}, normVec(synthHidden))
 			add(p+"post_feedforward_layernorm.weight", []int{synthHidden}, normVec(synthHidden))
 		}
-		add(p+"self_attn.q_proj.weight", []int{qDim, synthHidden}, randMat(qDim, synthHidden, 0.06))
-		add(p+"self_attn.k_proj.weight", []int{kvDim, synthHidden}, randMat(kvDim, synthHidden, 0.06))
-		add(p+"self_attn.v_proj.weight", []int{kvDim, synthHidden}, randMat(kvDim, synthHidden, 0.06))
-		add(p+"self_attn.o_proj.weight", []int{synthHidden, qDim}, randMat(synthHidden, qDim, 0.06))
-		if family == "qwen2" {
-			add(p+"self_attn.q_proj.bias", []int{qDim}, randVec(qDim, 0, 0.02))
-			add(p+"self_attn.k_proj.bias", []int{kvDim}, randVec(kvDim, 0, 0.02))
-			add(p+"self_attn.v_proj.bias", []int{kvDim}, randVec(kvDim, 0, 0.02))
+		if family == "phi3" {
+			// Phi-3/Phi-4 use fused qkv_proj and gate_up_proj weights.
+			add(p+"self_attn.qkv_proj.weight", []int{qDim + 2*kvDim, synthHidden}, randMat(qDim+2*kvDim, synthHidden, 0.06))
+			add(p+"self_attn.o_proj.weight", []int{synthHidden, qDim}, randMat(synthHidden, qDim, 0.06))
+			add(p+"mlp.gate_up_proj.weight", []int{2 * synthInter, synthHidden}, randMat(2*synthInter, synthHidden, 0.06))
+			add(p+"mlp.down_proj.weight", []int{synthHidden, synthInter}, randMat(synthHidden, synthInter, 0.06))
+		} else {
+			add(p+"self_attn.q_proj.weight", []int{qDim, synthHidden}, randMat(qDim, synthHidden, 0.06))
+			add(p+"self_attn.k_proj.weight", []int{kvDim, synthHidden}, randMat(kvDim, synthHidden, 0.06))
+			add(p+"self_attn.v_proj.weight", []int{kvDim, synthHidden}, randMat(kvDim, synthHidden, 0.06))
+			add(p+"self_attn.o_proj.weight", []int{synthHidden, qDim}, randMat(synthHidden, qDim, 0.06))
+			if family == "qwen2" {
+				add(p+"self_attn.q_proj.bias", []int{qDim}, randVec(qDim, 0, 0.02))
+				add(p+"self_attn.k_proj.bias", []int{kvDim}, randVec(kvDim, 0, 0.02))
+				add(p+"self_attn.v_proj.bias", []int{kvDim}, randVec(kvDim, 0, 0.02))
+			}
+			if family == "qwen3" || family == "gemma3cg" {
+				add(p+"self_attn.q_norm.weight", []int{headDim}, normVec(headDim))
+				add(p+"self_attn.k_norm.weight", []int{headDim}, normVec(headDim))
+			}
+			add(p+"mlp.gate_proj.weight", []int{synthInter, synthHidden}, randMat(synthInter, synthHidden, 0.06))
+			add(p+"mlp.up_proj.weight", []int{synthInter, synthHidden}, randMat(synthInter, synthHidden, 0.06))
+			add(p+"mlp.down_proj.weight", []int{synthHidden, synthInter}, randMat(synthHidden, synthInter, 0.06))
 		}
-		if family == "qwen3" || family == "gemma3cg" {
-			add(p+"self_attn.q_norm.weight", []int{headDim}, normVec(headDim))
-			add(p+"self_attn.k_norm.weight", []int{headDim}, normVec(headDim))
-		}
-		add(p+"mlp.gate_proj.weight", []int{synthInter, synthHidden}, randMat(synthInter, synthHidden, 0.06))
-		add(p+"mlp.up_proj.weight", []int{synthInter, synthHidden}, randMat(synthInter, synthHidden, 0.06))
-		add(p+"mlp.down_proj.weight", []int{synthHidden, synthInter}, randMat(synthHidden, synthInter, 0.06))
 	}
 	textConfig := map[string]any{
 		"hidden_size":             synthHidden,
@@ -246,6 +255,29 @@ func writeSyntheticModelDir(t *testing.T, family, dtype string) string {
 		textConfig["final_logit_softcapping"] = 30.0
 		textConfig["sliding_window"] = 4
 		config = textConfig
+	case "mistral":
+		textConfig["architectures"] = []string{"MistralForCausalLM"}
+		textConfig["model_type"] = "mistral"
+		textConfig["tie_word_embeddings"] = false
+		textConfig["rope_theta"] = 1000000.0
+		textConfig["sliding_window"] = 4
+		config = textConfig
+		entries = append(entries, stEntry{name: "lm_head.weight", shape: []int{synthVocab, synthHidden}, vals: randMat(synthVocab, synthHidden, 0.06)})
+	case "phi3":
+		textConfig["architectures"] = []string{"Phi3ForCausalLM"}
+		textConfig["model_type"] = "phi3"
+		textConfig["tie_word_embeddings"] = false
+		textConfig["hidden_act"] = "silu"
+		textConfig["partial_rotary_factor"] = 0.75 // rotary dim 12 = 3/4 of head_dim 16
+		textConfig["sliding_window"] = 4
+		textConfig["original_max_position_embeddings"] = 16
+		textConfig["rope_scaling"] = map[string]any{
+			"type":         "longrope",
+			"short_factor": []float64{1.0, 1.02, 1.04, 1.06, 1.08, 1.1},
+			"long_factor":  []float64{1.0, 1.5, 2.0, 2.5, 3.0, 3.5},
+		}
+		config = textConfig
+		entries = append(entries, stEntry{name: "lm_head.weight", shape: []int{synthVocab, synthHidden}, vals: randMat(synthVocab, synthHidden, 0.06)})
 	case "gemma3cg":
 		textCfg := map[string]any{
 			"model_type":              "gemma3_text",

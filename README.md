@@ -44,9 +44,11 @@ model, err = goformer.AutoModelForCausalLM.FromPretrained("Qwen/Qwen2.5-0.5B-Ins
   - Qwen3 (`Qwen3ForCausalLM`; thinking mode can be disabled through a template variable)
   - Gemma 2 (`Gemma2ForCausalLM`)
   - Gemma 3 (`Gemma3ForCausalLM`, and the language-model part of `Gemma3ForConditionalGeneration` for 4B+ multimodal checkpoints)
+  - Mistral / Ministral (`MistralForCausalLM`; sliding-window attention and GQA)
+  - Phi-3 / Phi-3.5 / Phi-4-mini / Phi-4 (`Phi3ForCausalLM`; fused QKV and gate/up projections, sliding-window attention, partial rotary embeddings and LongRoPE short/long context switching with automatic KV-cache rebuild)
 - **Batched prefill**: prompt tokens are processed in chunks on both backends. The CPU chunked path reuses every weight row across tokens; the CUDA path uses tiled bf16 GEMM kernels (up to 16 tokens per chunk).
-- **Fast tokenizer**: `tokenizer.json` (BPE) support; byte-level (Qwen/Llama), SentencePiece-style byte-fallback (Gemma), `Digits`, added/special tokens, BOS/EOS post-processors.
-- **Jinja chat template engine**: dependency-free subset that matches the Qwen2.5, Qwen3, Llama 3.2, Gemma 2 and Gemma 3 templates.
+- **Fast tokenizer**: `tokenizer.json` (BPE) support; byte-level (Qwen/Llama/Gemma/Phi-4/Phi-4-mini/Ministral), SentencePiece-style `Metaspace` with byte fallback and `Strip` decoding (Mistral/Phi-3/Phi-3.5), `Split` with `invert`/`Removed`, lookahead patterns through a pure-Go backtracking regex fallback, `Digits`, added/special tokens, BOS/EOS post-processors.
+- **Jinja chat template engine**: dependency-free subset that matches the Qwen2.5, Qwen3, Llama 3.2, Gemma 2, Gemma 3, Mistral v0.3, Ministral, Phi-3, Phi-3.5, Phi-4 and Phi-4-mini templates, including `selectattr`/`rejectattr`, loop filters and `equalto` tests.
 - **Generation options**: `max_new_tokens`, `temperature`, `top_p`, `top_k`, `repetition_penalty`, `do_sample`, `seed`, token callbacks and streaming text output.
 - **Memory friendly**: CPU weights are `mmap`-ed from disk without copying; the KV cache grows on demand on both backends.
 - **Concurrency-safe**: multiple `Generate`/`Chat` calls can run concurrently on the same model, on CPU or GPU (each call gets its own KV cache and CUDA stream).
@@ -195,6 +197,8 @@ for _, d := range goformer.AvailableDevices() {
 | Qwen3 | `Qwen3ForCausalLM` | `Qwen/Qwen3-0.6B`, `Qwen/Qwen3-1.7B` |
 | Gemma 2 | `Gemma2ForCausalLM` | `google/gemma-2-2b-it`, `unsloth/gemma-2-2b-it` |
 | Gemma 3 | `Gemma3ForCausalLM`, `Gemma3ForConditionalGeneration` | `google/gemma-3-1b-it`, `google/gemma-3-4b-it`, `unsloth/gemma-3-4b-it` |
+| Mistral / Ministral | `MistralForCausalLM` | `mistralai/Mistral-7B-Instruct-v0.3`, `mistralai/Ministral-8B-Instruct-2410` |
+| Phi-3 / Phi-3.5 / Phi-4-mini / Phi-4 | `Phi3ForCausalLM` | `microsoft/Phi-3-mini-4k-instruct`, `microsoft/Phi-3.5-mini-instruct`, `microsoft/Phi-4-mini-instruct`, `microsoft/Phi-4` |
 
 All supported families run on both the CPU and CUDA backends.
 
@@ -202,6 +206,8 @@ Notes:
 
 - Gated repositories such as `meta-llama/*` and `google/gemma*` require accepting the license on Hugging Face and using the `HF_TOKEN` environment variable or the `goformer.WithToken("hf_...")` option. Open mirrors of the same models (for example `unsloth/*`) work without a token.
 - Gemma 3 4B+ checkpoints are multimodal, but Goformer loads only the language-model part; image input is not supported.
+- Phi-3.5 and Phi-4-mini use LongRoPE. Within the original context length (`original_max_position_embeddings`, 4096) the short factors are used; when generation crosses that length, Goformer rebuilds the KV cache once with the long-context factors (matching `Phi3ForCausalLM` in `transformers`).
+- Mistral and Phi-3/Phi-4 checkpoints set `sliding_window`; attention is windowed on every layer when configured (Mistral and Phi-3 default to enabling it, and an explicit `use_sliding_window: false` disables it).
 - Only `safetensors` weights (`F32`, `F16`, `BF16`) are supported. `.bin`, GGUF and quantized checkpoints are not supported.
 - Only "fast" tokenizers with a `tokenizer.json` are supported. Legacy slow tokenizers that only ship `tokenizer.model` / `vocab.json` are not supported.
 - Fine-tunes that use the same architecture (for example Qwen2.5-Coder/Math, Llama/Gemma derivatives) work without any extra code as long as their configs are compatible.
@@ -219,9 +225,10 @@ The following models were verified against Python `transformers` (PyTorch, float
 | `unsloth/gemma-3-1b-it` | ~5e-5 / ~4e-5 | exact |
 | `unsloth/gemma-3-1b-it` (569-token context) | ~4.5e-4 / ~4.6e-4 | exact |
 | `unsloth/gemma-3-4b-it` | coherent output on CPU and CUDA | — |
+| `microsoft/Phi-4-mini-instruct` | ~5.3e-5 / ~3.7e-5 | exact (12 tokens) |
 | `HuggingFaceTB/SmolLM2-135M-Instruct` | Hub download, tokenizer parity, chat and cache reload verified | — |
 
-In addition, the tokenizer was compared against 6 real tokenizers through Python `tokenizers` on 250 random strings (no encode/decode differences). Synthetic tests verify that GPU logits match CPU logits within ~1e-6 for all five architecture families.
+In addition, the tokenizer was compared against 9 real tokenizers through Python `tokenizers` (Mistral 7B v0.3, Ministral 8B, Phi-3-mini, Phi-3.5-mini, Phi-4, Phi-4-mini, Qwen2.5, Llama 3.2 and Gemma 3) on 175 mixed English/Turkish/Unicode/whitespace strings: zero encode/decode differences, including streaming decode. Their chat templates were compared against `transformers` rendering and tokenization. Synthetic Mistral and Phi-3 models (fused weights, partial rotary, sliding window and the LongRoPE short/long switch) match PyTorch float32 logits to ~2e-7 on CPU and CUDA. Synthetic tests also verify that GPU logits match CPU logits within ~1e-6 for all seven architecture families.
 
 Measured on this development machine (Intel i7-13650HX, 20 threads; NVIDIA RTX 4060 Laptop GPU 8 GB, compute capability 8.9):
 
@@ -233,10 +240,11 @@ Measured on this development machine (Intel i7-13650HX, 20 threads; NVIDIA RTX 4
 | `Gemma-3-1B-it` | — | ~93 tok/s | ~1.3 s (~20× faster than CPU) |
 | `Gemma-2-2B-it` | — | ~30 tok/s | ~3.4 s |
 | `Gemma-3-4B-it` | — | ~25 tok/s (short context, 8 GB GPU) | — |
+| `Phi-4-mini-instruct` | ~3.2 tok/s | ~13 tok/s | — |
 
 Decode figures are measured after prefill on a short prompt. Numbers depend heavily on CPU, GPU and memory bandwidth.
 
-**VRAM note:** `gemma-3-4b-it` language weights take roughly 7.7 GB in bf16. It loads and runs on an 8 GB RTX 4060 for short prompts, but there is little room left for the KV cache; use a 12 GB+ GPU (or the CPU) for longer contexts with 4B models. Quantized weights are not supported yet.
+**VRAM note:** `gemma-3-4b-it` and `Phi-4-mini-instruct` weights take roughly 7.7 GB in bf16. They load and run on an 8 GB RTX 4060 for short prompts, but there is little room left for the KV cache; use a 12 GB+ GPU (or the CPU) for longer contexts with 4B models. Quantized weights are not supported yet.
 
 ## Generation Options
 
@@ -320,7 +328,9 @@ defer model.Close()
 
 - Every model has a shared front end (config parsing, weight validation, architecture registry) and a device backend selected at load time. CPU and CUDA backends implement the same internal `causalModel` interface, so generation, sampling, chat templates and the public API are device-independent.
 - **CPU backend**: `mmap`-ed weights in bf16/f16/f32; AVX2+FMA bf16 dot products on amd64; tiled batched prefill that reuses weight rows across up to 8 tokens; pure Go fallback on other platforms.
-- **CUDA backend**: weights uploaded to VRAM as bf16; f32 activations and KV cache; dynamically loaded driver API via `purego`; custom PTX kernels for GEMV, tiled shared-memory GEMM, RMSNorm, RoPE, GQA causal attention with online softmax, SiLU/GELU and elementwise ops.
+- **CUDA backend**: weights uploaded to VRAM as bf16; f32 activations and KV cache; dynamically loaded driver API via `purego`; custom PTX kernels for GEMV, tiled shared-memory GEMM, RMSNorm, RoPE, GQA causal attention with sliding window/online softmax, SiLU/GELU and elementwise ops.
+- **Dense families share one implementation**: Phi-3/Phi-3.5/Phi-4-mini/Phi-4 fuse `qkv_proj` and `gate_up_proj`; the loader exposes zero-copy row views as separate Q/K/V and gate/up tensors, so the same forward path serves all dense models.
+- **LongRoPE**: models with `longrope` rope scaling keep short and long inverse-frequency tables. Prompt prefill and generation select the table from the sequence length; `Generate` rebuilds the KV cache once when the sequence grows past `original_max_position_embeddings`.
 - Prompt tokens are pre-filled in chunks (CPU: 8 tokens, CUDA: 16 tokens); generated tokens are decoded one at a time with the KV cache.
 - The KV cache starts small and grows geometrically up to the maximum sequence length needed for the call, on both backends.
 
@@ -331,7 +341,7 @@ defer model.Close()
 - **CPU inference** is available everywhere but slower than GPU; single-token decode is bound by memory bandwidth.
 - **Batch size 1 per call**: for multiple concurrent requests, run multiple `Generate` calls in parallel (on CUDA each call uses its own stream; the GPU schedules them).
 - No tool calling, image/audio input or multimodal inference (Gemma 3 runs its text part only).
-- Chat templates support a commonly used subset of Jinja: `if/elif/else`, `for/else`, `loop.*`, `set`, `namespace`, slicing, common filters (`trim`, `length`, `tojson`, `default`, `join`, ...), tests (`defined`, `string`, `iterable`, `mapping`, `none`, ...), `strftime_now` and `raise_exception`. Advanced Jinja features outside this subset (macros, imports) are not supported.
+- Chat templates support a commonly used subset of Jinja: `if/elif/else`, `for/else` (including loop filters such as `for x in items if cond`), `loop.*`, `set`, `namespace`, slicing, common filters (`trim`, `length`, `tojson`, `default`, `join`, `selectattr`, `rejectattr`, ...), tests (`defined`, `string`, `iterable`, `mapping`, `none`, `equalto`/`eq`, `ne`, `in`, ...), `strftime_now` and `raise_exception`. Advanced Jinja features outside this subset (macros, imports) are not supported.
 - `Chat` works with text-only `Message` values; extra template variables can be passed with `WithTemplateVariable`.
 - Custom Python code requiring `trust_remote_code` is not executed.
 
@@ -342,7 +352,7 @@ go test ./...
 go test -race ./...
 ```
 
-The repository tests require no network access: they cover synthetic tokenizers, end-to-end generation with tiny synthetic models on CPU and (when a CUDA GPU is present) CUDA, safetensors parsing, configuration, RoPE math, sampling, the chat template engine, concurrency, batched prefill parity and the download logic (against a local test server). CUDA tests skip automatically on machines without an NVIDIA GPU.
+The repository tests require no network access: they cover synthetic tokenizers (Metaspace/byte-fallback/Strip, Split invert+Removed, lookahead patterns, streaming parity), end-to-end generation with tiny synthetic models on CPU and (when a CUDA GPU is present) CUDA, safetensors parsing, configuration, RoPE/LongRoPE math and boundary switching, sampling, the chat template engine, concurrency, batched prefill parity and the download logic (against a local test server). CUDA tests skip automatically on machines without an NVIDIA GPU.
 
 Smoke test with a real model (CPU by default, or set `GOFORMER_TEST_DEVICE`):
 

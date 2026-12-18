@@ -151,6 +151,38 @@ func applyFilter(name string, v any, args []any, kwargs map[string]any) (any, er
 			return nil, err
 		}
 		return items, nil
+	case "selectattr", "rejectattr":
+		if len(args) < 1 {
+			return nil, fmt.Errorf("%s filter requires an attribute name", name)
+		}
+		attrName := toOutputString(args[0])
+		items, err := toAnySlice(v)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]any, 0, len(items))
+		for _, it := range items {
+			av, aerr := attrGet(it, attrName)
+			if aerr != nil {
+				av = undefinedValue{name: attrName}
+			}
+			var keep bool
+			if len(args) >= 2 {
+				keep, err = evalTestName(toOutputString(args[1]), av, args[2:])
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				keep = truthy(av)
+			}
+			if name == "rejectattr" {
+				keep = !keep
+			}
+			if keep {
+				out = append(out, it)
+			}
+		}
+		return out, nil
 	case "first":
 		items, err := toAnySlice(v)
 		if err != nil {

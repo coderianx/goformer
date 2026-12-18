@@ -1,6 +1,7 @@
 package goformer
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -9,6 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/dlclark/regexp2"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -52,6 +54,12 @@ type rawComponent struct {
 	UseRegex         bool   `json:"use_regex"`
 	TrimOffsets      bool   `json:"trim_offsets"`
 	IndividualDigits bool   `json:"individual_digits"`
+
+	Replacement   string `json:"replacement"`
+	PrependScheme string `json:"prepend_scheme"`
+	Split         *bool  `json:"split"`
+	Start         *int   `json:"start"`
+	Stop          *int   `json:"stop"`
 
 	Single        []postItemJSON              `json:"single"`
 	Pair          []postItemJSON              `json:"pair"`
@@ -364,10 +372,7 @@ func parseNormalizer(raw json.RawMessage) (normalizer, error) {
 			replacement = *c.Content
 		}
 		return normalizerFunc(func(s string) string {
-			if pat.literal != nil {
-				return strings.ReplaceAll(s, *pat.literal, replacement)
-			}
-			return pat.re.ReplaceAllString(s, replacement)
+			return pat.replace(s, replacement)
 		}), nil
 	case "Sequence":
 		var stages []normalizer
@@ -403,6 +408,7 @@ func isJSONNull(raw json.RawMessage) bool {
 type patternSpec struct {
 	literal   *string
 	re        *regexp.Regexp
+	re2       *regexp2.Regexp
 	regexStr  string
 	gpt2Like  bool
 	maxDigits int
@@ -431,10 +437,18 @@ func parsePattern(raw json.RawMessage) (*patternSpec, error) {
 			return spec, nil
 		}
 		re, err := regexp.Compile(rs)
-		if err != nil {
-			return nil, fmt.Errorf("compile regex %q: %w", rs, err)
+		if err == nil {
+			spec.re = re
+			return spec, nil
 		}
-		spec.re = re
+		// Go's regexp (RE2) does not support lookaround or backtracking
+		// constructs used by some newer tokenizers (e.g. cl100k/o200k-style
+		// patterns). Fall back to the pure Go backtracking engine regexp2.
+		re2, err2 := regexp2.Compile(rs, 0)
+		if err2 != nil {
+			return nil, fmt.Errorf("compile regex %q: %w (and regexp2: %v)", rs, err, err2)
+		}
+		spec.re2 = re2
 		return spec, nil
 	}
 	return nil, fmt.Errorf("pattern must contain String or Regex")
@@ -449,6 +463,24 @@ func isGPT2LikePattern(rs string) bool {
 }
 
 // findAll returns non-overlapping [start,end) byte spans of all matches.
+// replacePattern applies a Replace-style substitution using the compiled
+// pattern, supporting both stdlib regexp and regexp2 fallback patterns.
+func (p *patternSpec) replace(s, replacement string) string {
+	if p.literal != nil {
+		return strings.ReplaceAll(s, *p.literal, replacement)
+	}
+	if p.re != nil {
+		return p.re.ReplaceAllString(s, replacement)
+	}
+	if p.re2 != nil {
+		out, err := p.re2.Replace(s, replacement, -1, -1)
+		if err == nil {
+			return out
+		}
+	}
+	return s
+}
+
 func (p *patternSpec) findAll(s string) [][2]int {
 	if p.literal != nil {
 		lit := *p.literal
@@ -468,10 +500,33 @@ func (p *patternSpec) findAll(s string) [][2]int {
 	if p.gpt2Like {
 		return scanGPT2Like(s, p.maxDigits)
 	}
+	if p.re2 != nil {
+		return regexp2FindAll(p.re2, s)
+	}
 	raw := p.re.FindAllStringIndex(s, -1)
 	spans := make([][2]int, len(raw))
 	for i, m := range raw {
 		spans[i] = [2]int{m[0], m[1]}
+	}
+	return spans
+}
+
+// regexp2FindAll returns non-overlapping [start,end) byte spans for all
+// matches. regexp2 reports rune indices, so they are converted to byte offsets.
+func regexp2FindAll(re *regexp2.Regexp, s string) [][2]int {
+	offsets := make([]int, 0, utf8.RuneCountInString(s)+1)
+	for i := range s {
+		offsets = append(offsets, i)
+	}
+	offsets = append(offsets, len(s))
+	var spans [][2]int
+	m, err := re.FindStringMatch(s)
+	for err == nil && m != nil {
+		startR, endR := m.Index, m.Index+m.Length
+		if startR >= 0 && endR >= startR && endR < len(offsets) {
+			spans = append(spans, [2]int{offsets[startR], offsets[endR]})
+		}
+		m, err = re.FindNextMatch(m)
 	}
 	return spans
 }
@@ -654,20 +709,34 @@ func matchGPT2LikeAt(s string, i, maxDigits int) int {
 }
 
 type preTokenizer interface {
-	preTokenize(string) []string
+	// preTokenize splits s into pieces. atStart reports whether s begins at
+	// the very start of the original input (used by Metaspace "first").
+	preTokenize(s string, atStart bool) []string
 }
 
-type preTokenizerFunc func(string) []string
+type preTokenizerFunc func(string, bool) []string
 
-func (f preTokenizerFunc) preTokenize(s string) []string { return f(s) }
+func (f preTokenizerFunc) preTokenize(s string, atStart bool) []string { return f(s, atStart) }
 
 type splitPreTokenizer struct {
 	pat      *patternSpec
 	behavior string
+	invert   bool
 }
 
-func (p *splitPreTokenizer) preTokenize(text string) []string {
+func (p *splitPreTokenizer) preTokenize(text string, _ bool) []string {
 	matches := p.pat.findAll(text)
+	if p.invert && p.behavior == "Removed" {
+		// Inverted Split with "Removed" keeps the original pattern matches and
+		// drops the gaps (cl100k/o200k-style pre-tokenizers use this form).
+		out := make([]string, 0, len(matches))
+		for _, m := range matches {
+			if m[1] > m[0] {
+				out = append(out, text[m[0]:m[1]])
+			}
+		}
+		return out
+	}
 	if len(matches) == 0 {
 		return []string{text}
 	}
@@ -742,7 +811,7 @@ type byteLevelPreTokenizer struct {
 	useRegex       bool
 }
 
-func (p *byteLevelPreTokenizer) preTokenize(s string) []string {
+func (p *byteLevelPreTokenizer) preTokenize(s string, _ bool) []string {
 	if p.addPrefixSpace && !strings.HasPrefix(s, " ") {
 		s = " " + s
 	}
@@ -765,7 +834,7 @@ type digitsPreTokenizer struct {
 	individual bool
 }
 
-func (p *digitsPreTokenizer) preTokenize(s string) []string {
+func (p *digitsPreTokenizer) preTokenize(s string, _ bool) []string {
 	var out []string
 	start := 0
 	i := 0
@@ -885,6 +954,29 @@ func matchGPT2OldAt(s string, i int) int {
 	return 0
 }
 
+// metaspacePreTokenizer implements the SentencePiece-style Metaspace
+// pre-tokenizer (used by Mistral and other Llama-2 tokenizer derivatives).
+type metaspacePreTokenizer struct {
+	replacement   string
+	prependScheme string
+}
+
+func (p *metaspacePreTokenizer) preTokenize(s string, atStart bool) []string {
+	if s == "" {
+		return nil
+	}
+	t := strings.ReplaceAll(s, " ", p.replacement)
+	switch p.prependScheme {
+	case "always":
+		t = p.replacement + t
+	case "first":
+		if atStart && !strings.HasPrefix(t, p.replacement) {
+			t = p.replacement + t
+		}
+	}
+	return []string{t}
+}
+
 func parsePreTokenizer(raw json.RawMessage) (preTokenizer, error) {
 	if isJSONNull(raw) {
 		return nil, nil
@@ -905,24 +997,21 @@ func parsePreTokenizer(raw json.RawMessage) (preTokenizer, error) {
 				stages = append(stages, st)
 			}
 		}
-		return preTokenizerFunc(func(s string) []string {
+		return preTokenizerFunc(func(s string, atStart bool) []string {
 			pieces := []string{s}
-			for _, st := range stages {
+			for si, st := range stages {
 				next := make([]string, 0, len(pieces))
-				for _, p := range pieces {
+				for pi, p := range pieces {
 					if p == "" {
 						continue
 					}
-					next = append(next, st.preTokenize(p)...)
+					next = append(next, st.preTokenize(p, atStart && si == 0 && pi == 0)...)
 				}
 				pieces = next
 			}
 			return pieces
 		}), nil
 	case "Split":
-		if c.Invert {
-			return nil, fmt.Errorf("Split pre-tokenizer with invert=true is not supported")
-		}
 		pat, err := parsePattern(c.Pattern)
 		if err != nil {
 			return nil, err
@@ -931,11 +1020,27 @@ func parsePreTokenizer(raw json.RawMessage) (preTokenizer, error) {
 		if behavior == "" {
 			behavior = "Isolated"
 		}
-		return &splitPreTokenizer{pat: pat, behavior: behavior}, nil
+		if c.Invert && behavior != "Removed" {
+			return nil, fmt.Errorf("Split pre-tokenizer with invert=true and behavior=%q is not supported", behavior)
+		}
+		return &splitPreTokenizer{pat: pat, behavior: behavior, invert: c.Invert}, nil
 	case "ByteLevel":
 		return &byteLevelPreTokenizer{addPrefixSpace: c.AddPrefixSpace, useRegex: c.UseRegex}, nil
 	case "Digits":
 		return &digitsPreTokenizer{individual: c.IndividualDigits}, nil
+	case "Metaspace":
+		replacement := c.Replacement
+		if replacement == "" {
+			replacement = "▁"
+		}
+		scheme := c.PrependScheme
+		if scheme == "" {
+			scheme = "always"
+		}
+		if c.Split != nil && *c.Split {
+			return nil, fmt.Errorf("Metaspace pre-tokenizer with split=true is not supported")
+		}
+		return &metaspacePreTokenizer{replacement: replacement, prependScheme: scheme}, nil
 	default:
 		return nil, fmt.Errorf("unsupported pre-tokenizer type %q", c.Type)
 	}
@@ -1044,61 +1149,132 @@ type decoderFunc func(string) []byte
 
 func (f decoderFunc) decodeToken(tok string) []byte { return f(tok) }
 
-func parseDecoder(raw json.RawMessage) (tokenDecoder, error) {
+type decoderFinalizer func([]byte) []byte
+
+// decoderResult is the parsed decoder: a per-token decoder plus an optional
+// finalizer that runs once on the concatenated decoded bytes (used by Strip).
+type decoderResult struct {
+	tok       tokenDecoder
+	finalize  decoderFinalizer
+	strip     bool
+	stripData []byte
+	stripFrom int
+	stripTo   int
+}
+
+func parseDecoder(raw json.RawMessage) (decoderResult, error) {
 	if isJSONNull(raw) {
-		return nil, nil
+		return decoderResult{}, nil
 	}
 	var c rawComponent
 	if err := json.Unmarshal(raw, &c); err != nil {
-		return nil, err
+		return decoderResult{}, err
 	}
 	switch c.Type {
 	case "ByteLevel":
-		return decoderFunc(func(tok string) []byte { return byteLevelDecodeToken(tok) }), nil
+		return decoderResult{tok: decoderFunc(func(tok string) []byte { return byteLevelDecodeToken(tok) })}, nil
 	case "Replace":
 		pat, err := parsePattern(c.Pattern)
 		if err != nil {
-			return nil, err
+			return decoderResult{}, err
 		}
 		content := ""
 		if c.Content != nil {
 			content = *c.Content
 		}
-		return decoderFunc(func(tok string) []byte {
-			if pat.literal != nil {
-				return []byte(strings.ReplaceAll(tok, *pat.literal, content))
-			}
-			return []byte(pat.re.ReplaceAllString(tok, content))
-		}), nil
+		return decoderResult{tok: decoderFunc(func(tok string) []byte {
+			return []byte(pat.replace(tok, content))
+		})}, nil
 	case "ByteFallback":
-		return decoderFunc(func(tok string) []byte {
+		return decoderResult{tok: decoderFunc(func(tok string) []byte {
 			if b, ok := parseByteFallbackToken(tok); ok {
 				return []byte{b}
 			}
 			return []byte(tok)
-		}), nil
+		})}, nil
 	case "Fuse":
-		return decoderFunc(func(tok string) []byte { return []byte(tok) }), nil
+		return decoderResult{tok: decoderFunc(func(tok string) []byte { return []byte(tok) })}, nil
+	case "Strip":
+		content := ""
+		if c.Content != nil {
+			content = *c.Content
+		}
+		start, stop := 0, 0
+		if c.Start != nil {
+			start = *c.Start
+		}
+		if c.Stop != nil {
+			stop = *c.Stop
+		}
+		cs := []byte(content)
+		fin := func(b []byte) []byte {
+			if len(cs) == 0 {
+				return b
+			}
+			for i := 0; i < start; i++ {
+				if bytes.HasPrefix(b, cs) {
+					b = b[len(cs):]
+				} else {
+					break
+				}
+			}
+			for i := 0; i < stop; i++ {
+				if bytes.HasSuffix(b, cs) {
+					b = b[:len(b)-len(cs)]
+				} else {
+					break
+				}
+			}
+			return b
+		}
+		return decoderResult{
+			tok:       decoderFunc(func(tok string) []byte { return []byte(tok) }),
+			finalize:  fin,
+			strip:     true,
+			stripData: cs,
+			stripFrom: start,
+			stripTo:   stop,
+		}, nil
 	case "Sequence":
+		res := decoderResult{tok: decoderFunc(func(tok string) []byte { return []byte(tok) })}
 		var stages []tokenDecoder
+		var fins []decoderFinalizer
 		for _, r := range c.Decoders {
 			st, err := parseDecoder(r)
 			if err != nil {
-				return nil, err
+				return decoderResult{}, err
 			}
-			if st != nil {
-				stages = append(stages, st)
+			if st.tok != nil {
+				stages = append(stages, st.tok)
+			}
+			if st.finalize != nil {
+				fins = append(fins, st.finalize)
+			}
+			if st.strip {
+				res.strip = true
+				res.stripData = st.stripData
+				res.stripFrom = st.stripFrom
+				res.stripTo = st.stripTo
 			}
 		}
-		return decoderFunc(func(tok string) []byte {
+		res.tok = decoderFunc(func(tok string) []byte {
 			b := []byte(tok)
 			for _, st := range stages {
 				b = st.decodeToken(string(b))
 			}
 			return b
-		}), nil
+		})
+		if len(fins) > 0 {
+			res.finalize = func(b []byte) []byte {
+				for _, f := range fins {
+					b = f(b)
+				}
+				return b
+			}
+		}
+		return res, nil
 	default:
-		return nil, fmt.Errorf("unsupported decoder type %q", c.Type)
+		return decoderResult{}, fmt.Errorf("unsupported decoder type %q", c.Type)
 	}
 }
 

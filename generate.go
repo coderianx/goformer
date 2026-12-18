@@ -173,7 +173,7 @@ func (m *CausalLM) generate(inputIDs []int, params *generateParams) ([]int, erro
 	if err != nil {
 		return nil, err
 	}
-	defer st.close()
+	defer func() { _ = st.close() }()
 	if err := m.model.forwardTokens(inputIDs, 0, st); err != nil {
 		return nil, err
 	}
@@ -181,6 +181,15 @@ func (m *CausalLM) generate(inputIDs []int, params *generateParams) ([]int, erro
 	if err := m.model.logits(st, logits); err != nil {
 		return nil, err
 	}
+
+	// LongRoPE models (Phi-3.5/Phi-4-mini) use short frequencies up to their
+	// original context length and long frequencies beyond it. When decoding
+	// crosses that boundary the KV cache must be recomputed with long factors.
+	ropeSwitchAt := 0
+	if sw, ok := m.model.(interface{ ropeSwitchAt() int }); ok {
+		ropeSwitchAt = sw.ropeSwitchAt()
+	}
+	longRopeActive := ropeSwitchAt <= 0 || len(inputIDs) > ropeSwitchAt
 
 	out := make([]int, len(inputIDs), len(inputIDs)+newTokens)
 	copy(out, inputIDs)
@@ -230,6 +239,26 @@ func (m *CausalLM) generate(inputIDs []int, params *generateParams) ([]int, erro
 		seen[tok] = struct{}{}
 		if i == newTokens-1 {
 			break
+		}
+		if ropeSwitchAt > 0 && !longRopeActive && pos >= ropeSwitchAt {
+			// The sequence grows past the original context length: rebuild the
+			// KV cache for all tokens so far with the long-context RoPE factors.
+			newSt, err := m.model.newRunState(len(inputIDs) + newTokens)
+			if err != nil {
+				return nil, err
+			}
+			if err := m.model.forwardTokens(out, 0, newSt); err != nil {
+				_ = newSt.close()
+				return nil, err
+			}
+			_ = st.close()
+			st = newSt
+			longRopeActive = true
+			pos++
+			if err := m.model.logits(st, logits); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		if err := m.model.forwardToken(tok, pos, st); err != nil {
 			return nil, err

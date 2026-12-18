@@ -2,6 +2,55 @@
 
 All notable changes to Goformer are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-18
+
+### Added
+
+- **Mistral / Ministral support** (`MistralForCausalLM`) on CPU and CUDA:
+  - Dense Mistral decoder with GQA, RoPE, optional attention bias, explicit or derived `head_dim` and optional sliding-window attention on every layer.
+  - Works with Mistral 7B v0.1/v0.2/v0.3, Ministral 3B/8B and fine-tunes that share the `MistralForCausalLM` architecture.
+- **Phi-3 / Phi-3.5 / Phi-4-mini / Phi-4 support** (`Phi3ForCausalLM`) on CPU and CUDA:
+  - Fused `qkv_proj` and `gate_up_proj` weights validated and exposed as zero-copy row slices, so the shared dense forward pass serves Phi checkpoints directly.
+  - MHA/GQA (`num_key_value_heads`), sliding-window attention, tied or untied `lm_head`, and `rms_norm_eps` default `1e-5`.
+  - Partial rotary embeddings (`partial_rotary_factor`, e.g. 0.75 for Phi-4-mini).
+  - LongRoPE (`rope_scaling.type == "longrope"`): `short_factor`/`long_factor` inverse-frequency tables, `original_max_position_embeddings` (top-level or inside `rope_scaling`), attention scaling (`attention_factor` override supported), and automatic KV-cache rebuild when generation crosses from short to long context.
+- **Tokenizer support for the new model families**:
+  - `Metaspace` pre-tokenizer (`prepend_scheme: first/always`, `split: false`) for Mistral-style SentencePiece tokenizers, including correct first-chunk handling across added tokens.
+  - `Split` pre-tokenizer with `invert: true` and `behavior: "Removed"` (cl100k/o200k-style patterns used by Phi-4, Phi-4-mini and Ministral).
+  - Pure-Go `regexp2` fallback in `parsePattern` for patterns with lookaround that Go's RE2 `regexp` cannot compile; also used by `Replace` normalizers and decoders.
+  - `Strip` decoder implemented as a finalizer over concatenated decoded bytes (`start`/`stop`, e.g. `Strip(" ", start=1)` for Mistral and Phi-3 tokenizers), with matching incremental streaming support in `textStreamDecoder`.
+  - Non-special added tokens pass through the decoder while special tokens are emitted verbatim when not skipped.
+- **Jinja chat template additions**:
+  - `selectattr` and `rejectattr` filters (with optional test name and arguments).
+  - Tests `equalto`/`eq`, `ne`/`!=`, `in`, `greaterthan`/`gt`, `lessthan`/`lt` usable with `is` and `selectattr`/`rejectattr`.
+  - Loop filters: `{% for x in seq if cond %}` and tuple unpacking in filtered loops; `loop.*` reflects the filtered sequence and `else` runs when no items match.
+  - Attribute restriction: unknown attributes on strings and lists evaluate to `undefined` instead of failing/being callable, while known string methods and list `count`/`index` remain available.
+- **Tests**:
+  - Config parsing for Mistral/Ministral, Phi-3-mini, Phi-4-mini and Phi-4; LongRoPE frequency and attention-scale checks against Python `transformers`/Phi-4-mini reference values.
+  - Synthetic model fixtures for Mistral and Phi-3 (including fused weights, partial rotary, sliding window and LongRoPE) in CPU/CUDA parity tests, plus a LongRoPE boundary-generation test that verifies cross-boundary cache rebuilds against full-forward greedy decoding.
+  - Tokenizer fixtures for Metaspace/byte-fallback/Strip decoding, Split invert+Removed, regexp2 lookahead fallback, Strip finalizer semantics, and streaming decode parity.
+  - Chat template tests for `selectattr`/`rejectattr`, loop filters and attribute restrictions.
+  - Differential verification against Python `tokenizers` (9 tokenizers, 175 strings, encode/decode and streaming) and `transformers` chat templates (Mistral 7B v0.3, Ministral 8B, Phi-3-mini, Phi-3.5-mini, Phi-4, Phi-4-mini).
+- Dependency: `github.com/dlclark/regexp2 v1.11.5` (pure Go, no CGO) for backtracking/lookaround tokenizer regexes.
+
+### Changed
+
+- Dense model forwards now select RoPE inverse frequencies and attention scaling per sequence length (`ropeForSeqLen`) and apply sliding-window attention to all layers for Mistral and Phi-3 families; `forwardTokens` prefill and `forwardToken` decode take the selected tables.
+- `modelConfig.UseSlidingWindow` is parsed as a tri-state (`*bool`) so Mistral/Phi-3 can default to enabled while honoring explicit `use_sliding_window: false`.
+- `Generate` allocates a fresh state and re-prefills all tokens with long-context frequencies when a LongRoPE model crosses `original_max_position_embeddings`.
+- Version bumped to `0.3.0`; documentation (README, architecture and contributing guides) updated with the new families, tokenizer/template features and measurements.
+
+### Verified
+
+- `microsoft/Phi-4-mini-instruct` (3.8B, LongRoPE short factors, partial rotary, fused weights, tied embeddings) on CPU and CUDA:
+  - Last-token logits match PyTorch float32 (`transformers` 4.52.4) with maximum absolute difference ~5.3e-5 on CPU and ~3.7e-5 on CUDA.
+  - 12 greedy generated tokens match PyTorch exactly on both backends; streaming `Chat` matches `Generate`.
+  - Measured ~13 tok/s CUDA decode and ~3.2 tok/s CPU decode on the development machine (RTX 4060 Laptop 8 GB).
+- Synthetic Mistral and Phi-3 models (fused weights, partial rotary, sliding window 4, LongRoPE switch at 16): CPU and CUDA logits match PyTorch float32 to ~2e-7 for both short-context and long-context (LongRoPE long-factor) prompts; CPU/CUDA logits agree within ~1e-6.
+- Tiny random `MistralForCausalLM` checkpoint: 6 greedy tokens match PyTorch on CPU and CUDA.
+- Tokenizer differential tests: zero encode/decode mismatches on 175 strings for Mistral 7B v0.3, Ministral 8B, Phi-3-mini, Phi-3.5-mini, Phi-4, Phi-4-mini, Qwen2.5, Llama 3.2 and Gemma 3; streaming decode matches `Decode` for all of them.
+- Chat template rendering and token IDs match `transformers` for Mistral 7B v0.3, Ministral 8B, Phi-3-mini, Phi-3.5-mini, Phi-4 and Phi-4-mini.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added

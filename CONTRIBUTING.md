@@ -34,7 +34,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the architecture and the 
 - The public API consists only of the exported types and functions in the root package; internal helpers start with a lowercase letter.
 - Platform-specific code (mmap, AVX2) is isolated behind build tags, and a pure Go fallback always exists.
 - The CUDA backend loads `libcuda.so.1` at runtime through `purego`; no CGO is used anywhere. PTX is embedded from `cuda_kernels.ptx`.
-- New model families implement the `causalModel` interface and register themselves in `init()` via `registerArchitecture`.
+- New model families implement the `causalModel` interface and register themselves in `init()` via `registerArchitecture`. Dense variants with sliding window, partial rotary and LongRoPE are served by `model_dense.go` and `cuda_model_dense.go`.
 
 ## Adding a New Model Family
 
@@ -45,7 +45,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the architecture and the 
 5. Add CUDA support: implement `newCUDA<Family>Model` (weights uploaded as bf16, f32 vectors), wire it into `cuda_select.go`, and add any required kernels to `cuda_kernels.cu`.
 6. Add the family to the synthetic model builder in `testutil_test.go`; `TestCUDASyntheticModels` automatically compares CPU and CUDA logits when a GPU is available.
 7. Compare real model outputs against Python `transformers` (PyTorch) references on CPU and CUDA: logits and greedy tokens must match.
-8. If tokenizer or chat template support is needed, extend `bpe.go` / `jinja_*.go` and run differential tests against Python `tokenizers` / `transformers`.
+8. If tokenizer or chat template support is needed, extend `bpe.go` / `jinja_*.go` and run differential tests against Python `tokenizers` / `transformers`. Check encode with/without special tokens, decode with/without `skip_special_tokens`, and streaming decode parity (`textStreamDecoder` vs `Decode`). Models that change RoPE parameters at runtime (e.g. LongRoPE) must also handle KV-cache rebuilds in `generate.go`.
 
 ## CUDA Kernel Changes
 

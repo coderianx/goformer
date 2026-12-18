@@ -151,13 +151,16 @@ func optionalVector(ws *weightStore, prefixes []string, suffix string, n int) ([
 }
 
 // ---------------------------------------------------------------------------
-// Dense transformer: Qwen2 / Qwen2.5, Llama 3, Qwen3
+// Dense transformer: Qwen2 / Qwen2.5, Llama 3, Qwen3, Mistral / Ministral,
+// Phi-3 / Phi-3.5 / Phi-4-mini / Phi-4
 // ---------------------------------------------------------------------------
 
 func init() {
 	registerArchitecture("qwen2", buildDenseModel)
 	registerArchitecture("llama", buildDenseModel)
 	registerArchitecture("qwen3", buildDenseModel)
+	registerArchitecture("mistral", buildDenseModel)
+	registerArchitecture("phi3", buildDenseModel)
 }
 
 func buildDenseModel(cfg *modelConfig, ws *weightStore) (causalModel, error) {
@@ -190,14 +193,17 @@ type denseModel struct {
 	headDim, numHeads, numKV     int
 	qDim, kvDim, ropeDim         int
 
-	ropeInv       []float64
-	ropeAttnScale float32
-	normEps       float32
-	attnScale     float32
-	qkNorm        bool
-	act           string
-	finalSoftcap  float32
-	embedScale    float32
+	ropeInv           []float64
+	ropeAttnScale     float32
+	ropeInvLong       []float64 // LongRoPE long-context frequencies (Phi-3.5+/Phi-4-mini)
+	ropeAttnScaleLong float32
+	ropeSwitchAtPos   int // LongRoPE switches when seq_len > ropeSwitchAtPos; 0 = no switch
+	normEps           float32
+	attnScale         float32
+	qkNorm            bool
+	act               string
+	finalSoftcap      float32
+	embedScale        float32
 }
 
 func newDenseModel(cfg *modelConfig, ws *weightStore) (*denseModel, error) {
@@ -221,9 +227,32 @@ func newDenseModel(cfg *modelConfig, ws *weightStore) (*denseModel, error) {
 	m.embedScale = 1.0
 	m.qkNorm = cfg.ModelType == "qwen3"
 
-	inv, ropeScale, err := computeRopeInvFreq(cfg.RopeTheta, ropeDim, cfg.RopeScaling, cfg.MaxPosition)
-	if err != nil {
-		return nil, err
+	var inv []float64
+	var ropeScale float32
+	if cfg.RopeScaling != nil && cfg.RopeScaling.Type == "longrope" {
+		shortInv, err := computeLongropeInvFreq(cfg.RopeTheta, ropeDim, cfg.RopeScaling.ShortFactor)
+		if err != nil {
+			return nil, err
+		}
+		longInv, err := computeLongropeInvFreq(cfg.RopeTheta, ropeDim, cfg.RopeScaling.LongFactor)
+		if err != nil {
+			return nil, err
+		}
+		scale := longropeAttentionScale(cfg.MaxPosition, cfg.RopeScaling.OriginalMaxPosition)
+		if cfg.RopeScaling.AttentionFactor != nil {
+			scale = float32(*cfg.RopeScaling.AttentionFactor)
+		}
+		inv = shortInv
+		ropeScale = scale
+		m.ropeInvLong = longInv
+		m.ropeAttnScaleLong = scale
+		m.ropeSwitchAtPos = cfg.RopeScaling.OriginalMaxPosition
+	} else {
+		var err error
+		inv, ropeScale, err = computeRopeInvFreq(cfg.RopeTheta, ropeDim, cfg.RopeScaling, cfg.MaxPosition)
+		if err != nil {
+			return nil, err
+		}
 	}
 	m.ropeInv = inv
 	m.ropeAttnScale = ropeScale
@@ -261,55 +290,116 @@ func newDenseModel(cfg *modelConfig, ws *weightStore) (*denseModel, error) {
 		if l.postAttnNorm, err = mustVector(ws, prefixes, p+"post_attention_layernorm.weight", hidden); err != nil {
 			return nil, err
 		}
-		if l.qW, err = mustMatrix(ws, prefixes, p+"self_attn.q_proj.weight", qDim, hidden); err != nil {
-			return nil, err
-		}
-		if l.kW, err = mustMatrix(ws, prefixes, p+"self_attn.k_proj.weight", kvDim, hidden); err != nil {
-			return nil, err
-		}
-		if l.vW, err = mustMatrix(ws, prefixes, p+"self_attn.v_proj.weight", kvDim, hidden); err != nil {
-			return nil, err
-		}
-		if l.oW, err = mustMatrix(ws, prefixes, p+"self_attn.o_proj.weight", hidden, qDim); err != nil {
-			return nil, err
-		}
-		if cfg.AttentionBias {
-			if l.qB, err = optionalVector(ws, prefixes, p+"self_attn.q_proj.bias", qDim); err != nil {
+		if cfg.ModelType == "phi3" {
+			// Phi-3/3.5/Phi-4 fuse QKV and gate/up projections into single
+			// matrices. Expose contiguous row views so the rest of the dense
+			// forward path stays unchanged.
+			qkv, err := mustMatrix(ws, prefixes, p+"self_attn.qkv_proj.weight", qDim+2*kvDim, hidden)
+			if err != nil {
 				return nil, err
 			}
-			if l.kB, err = optionalVector(ws, prefixes, p+"self_attn.k_proj.bias", kvDim); err != nil {
+			l.qW = sliceTensorRows(qkv, 0, qDim)
+			l.kW = sliceTensorRows(qkv, qDim, kvDim)
+			l.vW = sliceTensorRows(qkv, qDim+kvDim, kvDim)
+			if l.oW, err = mustMatrix(ws, prefixes, p+"self_attn.o_proj.weight", hidden, qDim); err != nil {
 				return nil, err
 			}
-			if l.vB, err = optionalVector(ws, prefixes, p+"self_attn.v_proj.bias", kvDim); err != nil {
+			gateUp, err := mustMatrix(ws, prefixes, p+"mlp.gate_up_proj.weight", 2*inter, hidden)
+			if err != nil {
+				return nil, err
+			}
+			l.gateW = sliceTensorRows(gateUp, 0, inter)
+			l.upW = sliceTensorRows(gateUp, inter, inter)
+			if l.downW, err = mustMatrix(ws, prefixes, p+"mlp.down_proj.weight", hidden, inter); err != nil {
+				return nil, err
+			}
+		} else {
+			if l.qW, err = mustMatrix(ws, prefixes, p+"self_attn.q_proj.weight", qDim, hidden); err != nil {
+				return nil, err
+			}
+			if l.kW, err = mustMatrix(ws, prefixes, p+"self_attn.k_proj.weight", kvDim, hidden); err != nil {
+				return nil, err
+			}
+			if l.vW, err = mustMatrix(ws, prefixes, p+"self_attn.v_proj.weight", kvDim, hidden); err != nil {
+				return nil, err
+			}
+			if l.oW, err = mustMatrix(ws, prefixes, p+"self_attn.o_proj.weight", hidden, qDim); err != nil {
+				return nil, err
+			}
+			if cfg.AttentionBias {
+				if l.qB, err = optionalVector(ws, prefixes, p+"self_attn.q_proj.bias", qDim); err != nil {
+					return nil, err
+				}
+				if l.kB, err = optionalVector(ws, prefixes, p+"self_attn.k_proj.bias", kvDim); err != nil {
+					return nil, err
+				}
+				if l.vB, err = optionalVector(ws, prefixes, p+"self_attn.v_proj.bias", kvDim); err != nil {
+					return nil, err
+				}
+			}
+			if m.qkNorm {
+				if l.qNorm, err = mustVector(ws, prefixes, p+"self_attn.q_norm.weight", headDim); err != nil {
+					return nil, err
+				}
+				if l.kNorm, err = mustVector(ws, prefixes, p+"self_attn.k_norm.weight", headDim); err != nil {
+					return nil, err
+				}
+			}
+			if l.gateW, err = mustMatrix(ws, prefixes, p+"mlp.gate_proj.weight", inter, hidden); err != nil {
+				return nil, err
+			}
+			if l.upW, err = mustMatrix(ws, prefixes, p+"mlp.up_proj.weight", inter, hidden); err != nil {
+				return nil, err
+			}
+			if l.downW, err = mustMatrix(ws, prefixes, p+"mlp.down_proj.weight", hidden, inter); err != nil {
 				return nil, err
 			}
 		}
-		if m.qkNorm {
-			if l.qNorm, err = mustVector(ws, prefixes, p+"self_attn.q_norm.weight", headDim); err != nil {
-				return nil, err
+		switch cfg.ModelType {
+		case "qwen3":
+			if cfg.UseSlidingWindow && cfg.SlidingWindow > 0 && i >= cfg.MaxWindowLayers {
+				l.isSliding = true
+				l.window = cfg.SlidingWindow
 			}
-			if l.kNorm, err = mustVector(ws, prefixes, p+"self_attn.k_norm.weight", headDim); err != nil {
-				return nil, err
+		case "phi3", "mistral":
+			// Sliding-window attention applies to every layer when configured.
+			if cfg.UseSlidingWindow && cfg.SlidingWindow > 0 {
+				l.isSliding = true
+				l.window = cfg.SlidingWindow
 			}
-		}
-		if l.gateW, err = mustMatrix(ws, prefixes, p+"mlp.gate_proj.weight", inter, hidden); err != nil {
-			return nil, err
-		}
-		if l.upW, err = mustMatrix(ws, prefixes, p+"mlp.up_proj.weight", inter, hidden); err != nil {
-			return nil, err
-		}
-		if l.downW, err = mustMatrix(ws, prefixes, p+"mlp.down_proj.weight", hidden, inter); err != nil {
-			return nil, err
-		}
-		// Qwen3 is the only dense family here that implements sliding-window
-		// attention (Qwen2/Llama ignore the config flags).
-		if cfg.ModelType == "qwen3" && cfg.UseSlidingWindow && cfg.SlidingWindow > 0 && i >= cfg.MaxWindowLayers {
-			l.isSliding = true
-			l.window = cfg.SlidingWindow
 		}
 	}
 	return m, nil
 }
+
+// sliceTensorRows returns a contiguous row slice [startRow, startRow+rows) of
+// a 2D tensor without copying the underlying data.
+func sliceTensorRows(t *tensor, startRow, rows int) *tensor {
+	cols := t.shape[1]
+	off := startRow * cols
+	n := rows * cols
+	elemSize := t.dtype.size()
+	nt := &tensor{dtype: t.dtype, shape: []int{rows, cols}}
+	nt.raw = t.raw[off*elemSize : (off+n)*elemSize]
+	if t.f32 != nil {
+		nt.f32 = t.f32[off : off+n]
+	}
+	if t.u16 != nil {
+		nt.u16 = t.u16[off : off+n]
+	}
+	return nt
+}
+
+func (m *denseModel) ropeForSeqLen(seqLen int) ([]float64, float32) {
+	if m.ropeInvLong != nil && m.ropeSwitchAtPos > 0 && seqLen > m.ropeSwitchAtPos {
+		return m.ropeInvLong, m.ropeAttnScaleLong
+	}
+	return m.ropeInv, m.ropeAttnScale
+}
+
+// ropeSwitchAt reports the sequence length at which LongRoPE switches to its
+// long-context frequencies (0 if the model does not use LongRoPE).
+func (m *denseModel) ropeSwitchAt() int { return m.ropeSwitchAtPos }
 
 func (m *denseModel) vocabSize() int   { return m.vocab }
 func (m *denseModel) maxPosition() int { return m.maxPos }
@@ -323,21 +413,30 @@ func (m *denseModel) forwardToken(tokenID, pos int, st generationState) error {
 	if err := s.ensureKV(pos); err != nil {
 		return err
 	}
-	m.forwardTokenCPU(tokenID, pos, s)
+	inv, scale := m.ropeForSeqLen(pos + 1)
+	m.forwardTokenCPU(tokenID, pos, s, inv, scale)
 	return nil
 }
 
 func (m *denseModel) forwardTokens(tokens []int, startPos int, st generationState) error {
 	s := st.(*runState)
+	if len(tokens) == 0 {
+		return nil
+	}
+	inv, scale := m.ropeForSeqLen(startPos + len(tokens))
 	if len(tokens) == 1 {
-		return m.forwardToken(tokens[0], startPos, st)
+		if err := s.ensureKV(startPos); err != nil {
+			return err
+		}
+		m.forwardTokenCPU(tokens[0], startPos, s, inv, scale)
+		return nil
 	}
 	for off := 0; off < len(tokens); off += cpuPrefillChunk {
 		end := off + cpuPrefillChunk
 		if end > len(tokens) {
 			end = len(tokens)
 		}
-		if err := m.prefillChunkCPU(tokens[off:end], startPos+off, s); err != nil {
+		if err := m.prefillChunkCPU(tokens[off:end], startPos+off, s, inv, scale); err != nil {
 			return err
 		}
 	}
@@ -346,7 +445,7 @@ func (m *denseModel) forwardTokens(tokens []int, startPos int, st generationStat
 
 // prefillChunkCPU processes up to cpuPrefillChunk prompt tokens together,
 // reusing each weight row across all tokens in the chunk.
-func (m *denseModel) prefillChunkCPU(tokens []int, startPos int, st *runState) error {
+func (m *denseModel) prefillChunkCPU(tokens []int, startPos int, st *runState, inv []float64, attnScale float32) error {
 	C := len(tokens)
 	if C == 0 {
 		return nil
@@ -370,14 +469,14 @@ func (m *denseModel) prefillChunkCPU(tokens []int, startPos int, st *runState) e
 			rmsNormHeadsRows(p.q[:qC], l.qNorm, m.numHeads, m.headDim, C, m.normEps, false)
 		}
 		for c := 0; c < C; c++ {
-			applyRoPEHeads(p.q[c*m.qDim:(c+1)*m.qDim], m.numHeads, m.headDim, m.ropeDim, startPos+c, m.ropeInv, m.ropeAttnScale)
+			applyRoPEHeads(p.q[c*m.qDim:(c+1)*m.qDim], m.numHeads, m.headDim, m.ropeDim, startPos+c, inv, attnScale)
 		}
 		matmulCPU(l.kW, p.xn[:hC], l.kB, p.kTmp[:kvC], m.kvDim, m.hidden, C)
 		if m.qkNorm {
 			rmsNormHeadsRows(p.kTmp[:kvC], l.kNorm, m.numKV, m.headDim, C, m.normEps, false)
 		}
 		for c := 0; c < C; c++ {
-			applyRoPEHeads(p.kTmp[c*m.kvDim:(c+1)*m.kvDim], m.numKV, m.headDim, m.ropeDim, startPos+c, m.ropeInv, m.ropeAttnScale)
+			applyRoPEHeads(p.kTmp[c*m.kvDim:(c+1)*m.kvDim], m.numKV, m.headDim, m.ropeDim, startPos+c, inv, attnScale)
 		}
 		matmulCPU(l.vW, p.xn[:hC], l.vB, p.vTmp[:kvC], m.kvDim, m.hidden, C)
 		for c := 0; c < C; c++ {
@@ -404,7 +503,7 @@ func (m *denseModel) prefillChunkCPU(tokens []int, startPos int, st *runState) e
 	return nil
 }
 
-func (m *denseModel) forwardTokenCPU(tokenID, pos int, st *runState) {
+func (m *denseModel) forwardTokenCPU(tokenID, pos int, st *runState, inv []float64, attnScale float32) {
 	m.embed.copyRowTo(tokenID, st.x, m.embedScale)
 	for li := range m.layers {
 		l := &m.layers[li]
@@ -416,7 +515,7 @@ func (m *denseModel) forwardTokenCPU(tokenID, pos int, st *runState) {
 		if m.qkNorm {
 			rmsNormHeads(st.q, l.qNorm, m.numHeads, m.headDim, m.normEps, false)
 		}
-		applyRoPEHeads(st.q, m.numHeads, m.headDim, m.ropeDim, pos, m.ropeInv, m.ropeAttnScale)
+		applyRoPEHeads(st.q, m.numHeads, m.headDim, m.ropeDim, pos, inv, attnScale)
 
 		// Keys and values are written directly into the KV cache.
 		kSlice := st.kCache[li][pos*m.kvDim : (pos+1)*m.kvDim]
@@ -425,7 +524,7 @@ func (m *denseModel) forwardTokenCPU(tokenID, pos int, st *runState) {
 		if m.qkNorm {
 			rmsNormHeads(kSlice, l.kNorm, m.numKV, m.headDim, m.normEps, false)
 		}
-		applyRoPEHeads(kSlice, m.numKV, m.headDim, m.ropeDim, pos, m.ropeInv, m.ropeAttnScale)
+		applyRoPEHeads(kSlice, m.numKV, m.headDim, m.ropeDim, pos, inv, attnScale)
 
 		vSlice := st.vCache[li][pos*m.kvDim : (pos+1)*m.kvDim]
 		l.vW.matvec(st.xn, vSlice)

@@ -35,6 +35,8 @@ type ropeScaling struct {
 	Factor              float64
 	OriginalMaxPosition int
 	OriginalExplicit    bool
+	ShortFactor         []float64
+	LongFactor          []float64
 	LowFreqFactor       float64
 	HighFreqFactor      float64
 	BetaFast            float64
@@ -45,17 +47,19 @@ type ropeScaling struct {
 }
 
 type rawRopeScaling struct {
-	RopeType                      string   `json:"rope_type"`
-	Type                          string   `json:"type"`
-	Factor                        *float64 `json:"factor"`
-	OriginalMaxPositionEmbeddings *int     `json:"original_max_position_embeddings"`
-	LowFreqFactor                 *float64 `json:"low_freq_factor"`
-	HighFreqFactor                *float64 `json:"high_freq_factor"`
-	BetaFast                      *float64 `json:"beta_fast"`
-	BetaSlow                      *float64 `json:"beta_slow"`
-	AttentionFactor               *float64 `json:"attention_factor"`
-	Mscale                        *float64 `json:"mscale"`
-	MscaleAllDim                  *float64 `json:"mscale_all_dim"`
+	RopeType                      string    `json:"rope_type"`
+	Type                          string    `json:"type"`
+	Factor                        *float64  `json:"factor"`
+	OriginalMaxPositionEmbeddings *int      `json:"original_max_position_embeddings"`
+	LowFreqFactor                 *float64  `json:"low_freq_factor"`
+	HighFreqFactor                *float64  `json:"high_freq_factor"`
+	BetaFast                      *float64  `json:"beta_fast"`
+	BetaSlow                      *float64  `json:"beta_slow"`
+	ShortFactor                   []float64 `json:"short_factor"`
+	LongFactor                    []float64 `json:"long_factor"`
+	AttentionFactor               *float64  `json:"attention_factor"`
+	Mscale                        *float64  `json:"mscale"`
+	MscaleAllDim                  *float64  `json:"mscale_all_dim"`
 }
 
 func parseRopeScaling(raw json.RawMessage, maxPos int) (*ropeScaling, error) {
@@ -73,13 +77,23 @@ func parseRopeScaling(raw json.RawMessage, maxPos int) (*ropeScaling, error) {
 	if typ == "" || typ == "default" {
 		return nil, nil
 	}
-	if rr.Factor == nil {
-		return nil, fmt.Errorf("rope_scaling type %q requires a factor", typ)
+	switch typ {
+	case "linear", "llama3", "yarn":
+		if rr.Factor == nil {
+			return nil, fmt.Errorf("rope_scaling type %q requires a factor", typ)
+		}
+	case "longrope":
+		if len(rr.ShortFactor) == 0 || len(rr.LongFactor) == 0 {
+			return nil, fmt.Errorf("longrope rope_scaling requires short_factor and long_factor")
+		}
+	default:
+		return nil, fmt.Errorf("unsupported rope_scaling type %q (supported: linear, llama3, yarn, longrope)", typ)
 	}
 	rs := &ropeScaling{
 		Type:                typ,
-		Factor:              *rr.Factor,
 		OriginalMaxPosition: maxPos,
+		ShortFactor:         append([]float64(nil), rr.ShortFactor...),
+		LongFactor:          append([]float64(nil), rr.LongFactor...),
 		LowFreqFactor:       1.0,
 		HighFreqFactor:      4.0,
 		BetaFast:            32.0,
@@ -87,6 +101,9 @@ func parseRopeScaling(raw json.RawMessage, maxPos int) (*ropeScaling, error) {
 		AttentionFactor:     rr.AttentionFactor,
 		Mscale:              rr.Mscale,
 		MscaleAllDim:        rr.MscaleAllDim,
+	}
+	if rr.Factor != nil {
+		rs.Factor = *rr.Factor
 	}
 	if rr.OriginalMaxPositionEmbeddings != nil {
 		rs.OriginalMaxPosition = *rr.OriginalMaxPositionEmbeddings
@@ -104,12 +121,7 @@ func parseRopeScaling(raw json.RawMessage, maxPos int) (*ropeScaling, error) {
 	if rr.BetaSlow != nil {
 		rs.BetaSlow = *rr.BetaSlow
 	}
-	switch typ {
-	case "linear", "llama3", "yarn":
-		return rs, nil
-	default:
-		return nil, fmt.Errorf("unsupported rope_scaling type %q (supported: linear, llama3, yarn)", typ)
-	}
+	return rs, nil
 }
 
 type rawModelConfig struct {
@@ -130,7 +142,8 @@ type rawModelConfig struct {
 	PartialRotaryFactor   *float64        `json:"partial_rotary_factor"`
 	SlidingWindow         *int            `json:"sliding_window"`
 	SlidingWindowPattern  *int            `json:"sliding_window_pattern"`
-	UseSlidingWindow      bool            `json:"use_sliding_window"`
+	UseSlidingWindow      *bool           `json:"use_sliding_window"`
+	OriginalMaxPosition   *int            `json:"original_max_position_embeddings"`
 	MaxWindowLayers       *int            `json:"max_window_layers"`
 	TieWordEmbeddings     *bool           `json:"tie_word_embeddings"`
 	AttentionBias         *bool           `json:"attention_bias"`
@@ -149,7 +162,7 @@ type rawModelConfig struct {
 // architectures.
 type modelConfig struct {
 	Architecture         string
-	ModelType            string // qwen2, llama, qwen3, gemma2, gemma3
+	ModelType            string // qwen2, llama, qwen3, gemma2, gemma3, mistral, phi3
 	HiddenSize           int
 	IntermediateSize     int
 	NumLayers            int
@@ -223,6 +236,10 @@ func parseModelConfig(data []byte) (*modelConfig, error) {
 		family = "gemma2"
 	case "Gemma3ForCausalLM", "Gemma3ForConditionalGeneration":
 		family = "gemma3"
+	case "MistralForCausalLM":
+		family = "mistral"
+	case "Phi3ForCausalLM":
+		family = "phi3"
 	}
 	if family == "" {
 		switch raw.ModelType {
@@ -236,6 +253,10 @@ func parseModelConfig(data []byte) (*modelConfig, error) {
 			family = "gemma2"
 		case "gemma3", "gemma3_text":
 			family = "gemma3"
+		case "mistral":
+			family = "mistral"
+		case "phi3":
+			family = "phi3"
 		}
 	}
 	if family == "" {
@@ -275,6 +296,9 @@ func parseModelConfig(data []byte) (*modelConfig, error) {
 	if raw.MaxPositionEmbeddings != nil {
 		c.MaxPosition = *raw.MaxPositionEmbeddings
 	}
+	if family == "phi3" {
+		c.RMSNormEps = 1e-5
+	}
 	if raw.RMSNormEps != nil {
 		c.RMSNormEps = *raw.RMSNormEps
 	}
@@ -290,7 +314,14 @@ func parseModelConfig(data []byte) (*modelConfig, error) {
 	if raw.SlidingWindow != nil {
 		c.SlidingWindow = *raw.SlidingWindow
 	}
-	c.UseSlidingWindow = raw.UseSlidingWindow
+	if raw.UseSlidingWindow != nil {
+		c.UseSlidingWindow = *raw.UseSlidingWindow
+	} else if family == "mistral" || family == "phi3" {
+		// Mistral and Phi-3 default to using the sliding window when the
+		// checkpoint configures one (MistralModel/Phi3Model use getattr(...,
+		// "use_sliding_window", True)).
+		c.UseSlidingWindow = true
+	}
 	if raw.MaxWindowLayers != nil {
 		c.MaxWindowLayers = *raw.MaxWindowLayers
 	}
@@ -361,6 +392,19 @@ func parseModelConfig(data []byte) (*modelConfig, error) {
 	rs, err := parseRopeScaling(raw.RopeScaling, c.MaxPosition)
 	if err != nil {
 		return nil, err
+	}
+	if rs != nil && rs.Type == "longrope" {
+		if raw.OriginalMaxPosition != nil {
+			rs.OriginalMaxPosition = *raw.OriginalMaxPosition
+			rs.OriginalExplicit = true
+		} else if !rs.OriginalExplicit {
+			// No original_max_position_embeddings in either the top-level
+			// config or rope_scaling: fall back to max_position_embeddings.
+			rs.OriginalMaxPosition = c.MaxPosition
+		}
+		if rs.OriginalMaxPosition <= 0 {
+			rs.OriginalMaxPosition = c.MaxPosition
+		}
 	}
 	c.RopeScaling = rs
 	return c, nil
@@ -477,4 +521,35 @@ func computeRopeInvFreq(theta float64, dim int, scaling *ropeScaling, maxPos int
 	default:
 		return nil, 0, fmt.Errorf("unsupported rope_scaling type %q", scaling.Type)
 	}
+}
+
+// computeLongropeInvFreq computes LongRoPE inverse frequencies for the given
+// short/long scaling factors (Phi-3.5 / Phi-4-mini style).
+func computeLongropeInvFreq(theta float64, dim int, factors []float64) ([]float64, error) {
+	half := dim / 2
+	if len(factors) != half {
+		return nil, fmt.Errorf("longrope factor list has %d entries, want %d (rotary dim %d)", len(factors), half, dim)
+	}
+	inv := make([]float64, half)
+	for i := 0; i < half; i++ {
+		if factors[i] == 0 {
+			return nil, fmt.Errorf("longrope factor %d is zero", i)
+		}
+		v := 1.0 / (factors[i] * math.Pow(theta, float64(2*i)/float64(dim)))
+		inv[i] = float64(float32(v))
+	}
+	return inv, nil
+}
+
+// longropeAttentionScale mirrors transformers' _compute_longrope_parameters
+// attention factor: sqrt(1 + ln(max_pos / original_max_pos) / ln(original_max_pos)).
+func longropeAttentionScale(maxPos, originalMax int) float32 {
+	if originalMax <= 1 || maxPos <= originalMax {
+		return 1
+	}
+	factor := float64(maxPos) / float64(originalMax)
+	if factor <= 1 {
+		return 1
+	}
+	return float32(math.Sqrt(1 + math.Log(factor)/math.Log(float64(originalMax))))
 }

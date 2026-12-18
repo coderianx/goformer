@@ -42,9 +42,9 @@ This document describes the internal structure of Goformer, the file layout, and
 | `device.go` | `DeviceInfo`, `AvailableDevices`, `WithDevice`, device string parsing |
 | `generate.go` | `Generate`, generation options, sampling (temperature/top-k/top-p/repetition penalty) |
 | `chat.go` | `Chat`, `ChatOption`, streaming and incremental decoding |
-| `config.go` | `config.json` parsing, family detection, normalized `modelConfig`, RoPE frequencies |
+| `config.go` | `config.json` parsing, family detection, normalized `modelConfig`, standard RoPE scaling and LongRoPE frequencies |
 | `architectures.go` | Model family registry (`registerArchitecture`, `architectureBuilderFor`) |
-| `model_dense.go` | Dense transformer for Qwen2/Qwen2.5, Llama 3.x, Qwen3: `causalModel` methods, CPU decode, CPU batched prefill, `runState`, KV cache |
+| `model_dense.go` | Dense transformer for Qwen2/Qwen2.5, Llama 3.x/3.2, Qwen3, Mistral/Ministral and Phi-3/Phi-3.5/Phi-4-mini/Phi-4: `causalModel` methods, CPU decode, CPU batched prefill, `runState`, KV cache; fused Phi-3 row slicing, sliding window, partial rotary and LongRoPE table selection |
 | `model_gemma.go` | Gemma 2 and Gemma 3 core (4 norms, QK-norm, softcaps, sliding window, local/global RoPE), CPU decode and prefill |
 | `compute.go` | CPU kernels: matrix-vector products, parallel work pool, RMSNorm, activations, softmax, attention, RoPE |
 | `cpu_prefill.go` | CPU batched prefill helpers: weight-reusing matmul, row norms, chunked causal attention |
@@ -53,20 +53,20 @@ This document describes the internal structure of Goformer, the file layout, and
 | `safetensors.go` | safetensors header and tensor views, F32/F16/BF16 conversions |
 | `mmap_unix.go`, `mmap_other.go` | Platform-specific file mapping |
 | `hub.go` | Hugging Face Hub downloads, cache, HTTP Range resume, progress callback |
-| `tokenizer.go` | `Tokenizer`, added-token splitting, encode/decode, incremental decoder |
-| `bpe.go` | `tokenizer.json` parsing, BPE, normalizer/pre-tokenizer/decoder/post-processor components |
+| `tokenizer.go` | `Tokenizer`, added-token splitting, encode/decode, incremental decoder (including leading `Strip` handling) |
+| `bpe.go` | `tokenizer.json` parsing, BPE, normalizer/pre-tokenizer/decoder/post-processor components: byte-level, `Metaspace`, `Split` (with `invert`/`Removed`), `Digits`, `Strip` decoder finalizer, pure-Go `regexp2` fallback for lookaround regex patterns |
 | `chat_template.go` | Public chat template API and render loop |
 | `jinja_lex.go` | Template and expression lexers |
 | `jinja_parse.go` | Template AST and expression parser |
-| `jinja_eval.go` | Value model, variable scopes, node evaluation, methods, builtins |
-| `jinja_filters.go` | Filters (`trim`, `length`, `tojson`, `default`, `join`, ...) |
-| `jinja_ops.go` | Tests (`is defined`, `is string`, ...) and operators |
+| `jinja_eval.go` | Value model, variable scopes, node evaluation, methods, builtins; attribute restriction on strings/lists |
+| `jinja_filters.go` | Filters (`trim`, `length`, `tojson`, `default`, `join`, `selectattr`, `rejectattr`, ...) |
+| `jinja_ops.go` | Tests (`is defined`, `is string`, `equalto`/`eq`, `ne`, `in`, ...) and operators |
 | `jinja_strftime.go` | `strftime_now` formatting |
 | `cuda_select.go` | Converts a loaded CPU model into its CUDA counterpart |
 | `cuda_driver.go` | CUDA driver function table, device enumeration, context, module loading, kernel launch argument packing, memory pools |
 | `cuda_driver_linux.go` / `cuda_driver_other.go` | Runtime `libcuda.so.1` loading via `purego` (Linux) / unsupported-platform stub |
 | `cuda_ops.go` | Device tensors, `cudaRunState`, KV cache growth, kernel launch wrappers |
-| `cuda_model_dense.go` | CUDA implementation of the dense families (decode + batched prefill + logits) |
+| `cuda_model_dense.go` | CUDA implementation of the dense families including Mistral/Ministral and Phi-3/Phi-3.5/Phi-4-mini/Phi-4 (decode + batched prefill + logits + LongRoPE selection) |
 | `cuda_model_gemma.go` | CUDA implementation of Gemma 2/3 |
 | `cuda_ptx.go` | Embeds `cuda_kernels.ptx` into the binary |
 | `cuda_kernels.cu` | CUDA C kernel source |
@@ -115,6 +115,9 @@ Generate(inputIDs, opts...)
        ├─ repetition penalty
        ├─ greedy argmax or sampleNextToken (temperature → top-k → top-p → softmax)
        ├─ EOS / max_new_tokens / callback checks
+       ├─ LongRoPE switch (Phi-3.5/Phi-4-mini): when pos reaches
+       │    original_max_position_embeddings, allocate a new state and
+       │    re-prefill all tokens with long-context frequencies
        └─ forwardToken + logits
 ```
 
@@ -135,6 +138,14 @@ type causalModel interface {
 ```
 
 The CPU implementation stores scratch buffers in `runState` (plus lazily allocated `cpuPrefillBuffers`); the CUDA implementation stores device pointers in `cudaRunState`. Generation, sampling and chat never need to know which backend is active.
+
+### Dense family details (Mistral and Phi-3/Phi-3.5/Phi-4-mini/Phi-4)
+
+- **Fused Phi-3 weights**: checkpoints store `self_attn.qkv_proj.weight` as `[qDim + 2*kvDim, hidden]` and `mlp.gate_up_proj.weight` as `[2*inter, hidden]`. `newDenseModel` validates the fused matrices and exposes Q/K/V and gate/up as zero-copy row slices (`sliceTensorRows`), so the rest of the dense forward pass is unchanged.
+- **Sliding window**: `use_sliding_window` defaults to true for Mistral and Phi-3 configs. When `sliding_window > 0`, every layer uses windowed causal attention (matching the HF causal mask that masks positions `<= pos - sliding_window`).
+- **Partial rotary**: `partial_rotary_factor` (0.75 for Phi-4-mini) reduces the rotary dimension used by RoPE while Q/K/V still use the full `head_dim`.
+- **LongRoPE**: `rope_scaling.type == "longrope"` supplies `short_factor` and `long_factor` lists of length `ropeDim/2`. `newDenseModel` precomputes both inverse-frequency tables and the attention scale (`sqrt(1 + ln(max_pos/original_max_pos)/ln(original_max_pos))`, unless an explicit `attention_factor` is configured). `ropeForSeqLen(seqLen)` picks the long table when `seqLen > original_max_position_embeddings`; `forwardTokens` applies that choice to the whole chunk, and `forwardToken` selects per position. `Generate` detects `ropeSwitchAt()` and rebuilds the KV cache once at the boundary, matching `Phi3ForCausalLM.prepare_inputs_for_generation`.
+- **Config defaults**: `original_max_position_embeddings` may appear at the top level or inside `rope_scaling`; `rms_norm_eps` defaults to `1e-5` for Phi-3; `head_dim` may be absent (derived as `hidden_size / num_attention_heads`) or explicit (e.g. Ministral).
 
 ## CUDA Backend Internals
 
@@ -166,7 +177,7 @@ The CPU implementation stores scratch buffers in `runState` (plus lazily allocat
 3. **Registration**: call `registerArchitecture("family", buildFn)` in `init()` in the same file.
 4. **Weight loading**: use `pickTensor` / `mustWeight` and `mustMatrix` / `mustVector` against the `weightStore`; return descriptive errors for missing weights or mismatched shapes.
 5. **CUDA support**: implement `toCUDA`-style constructors (`newCUDA<Family>Model`) and handle the type in `uploadModelToCUDA` (`cuda_select.go`). Add any new kernels to `cuda_kernels.cu` and regenerate PTX.
-6. **Tokenizer / template**: add new tokenizer components to `bpe.go` and template features to `jinja_*.go` if required, and compare against Python `tokenizers` / `transformers`.
+6. **Tokenizer / template**: add new tokenizer components to `bpe.go` and template features to `jinja_*.go` if required, and compare against Python `tokenizers` / `transformers`. Lookahead/lookbehind patterns are handled by the pure-Go `regexp2` fallback in `parsePattern`; decoder normalizers that transform the concatenated text (e.g. `Strip`) must also be handled by `textStreamDecoder` so streaming matches `Decode`.
 7. **Tests**:
    - Add the family to the synthetic model builder in `testutil_test.go` (load + `Generate` + `Chat` + close); `TestCUDASyntheticModels` will automatically compare CPU and CUDA logits when a GPU is present.
    - Prefer comparing real model logits with a PyTorch reference on CPU and CUDA; run the integration test with `GOFORMER_TEST_MODEL` (and `GOFORMER_TEST_DEVICE=cuda`).
@@ -180,3 +191,4 @@ The CPU implementation stores scratch buffers in `runState` (plus lazily allocat
 - **Batched decoding / continuous batching**: `generationState` owns all mutable state, so a future batch scheduler can create states per sequence and share weight buffers.
 - **Splitting into subpackages**: all internal code currently lives in one package, which keeps tests close to internals and lets platform assembly/kernels be called directly. If the package grows substantially, it can be split into `internal/tokenizer`, `internal/jinja`, `internal/model`, `internal/cpu` and `internal/cuda`; the registry and the `causalModel` interface are designed to survive that move.
 - **CUDA kernel build pipeline**: keep generated PTX committed so normal builds and CI never need CUDA tools. Only `cuda_kernels.cu` changes require running `scripts/gen-cuda-ptx.sh`.
+- **Context-extension schemes**: LongRoPE is the first scaling method that depends on sequence length and invalidates cached K/V rotations. Similar schemes (e.g. YaRN dynamic NTK variants) can reuse `ropeForSeqLen` and implement `ropeSwitchAt()` so `Generate` rebuilds the KV cache when needed.

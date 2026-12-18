@@ -28,6 +28,87 @@ func (e *unaryExpr) eval(ctx *evalContext) (any, error) {
 	return nil, fmt.Errorf("unknown unary operator %q", e.op)
 }
 
+// evalTestName evaluates a named Jinja test (and optional arguments). It is
+// used by the selectattr/rejectattr filters as well as the "is" operator.
+func evalTestName(name string, v any, args []any) (bool, error) {
+	switch name {
+	case "equalto", "eq", "==":
+		if len(args) < 1 {
+			return false, fmt.Errorf("test %q requires an argument", name)
+		}
+		return valuesEqual(v, args[0]), nil
+	case "ne", "!=":
+		if len(args) < 1 {
+			return false, fmt.Errorf("test %q requires an argument", name)
+		}
+		return !valuesEqual(v, args[0]), nil
+	case "in":
+		if len(args) < 1 {
+			return false, fmt.Errorf("test %q requires an argument", name)
+		}
+		return testIn(v, args[0])
+	case "greaterthan", "gt", ">":
+		if len(args) < 1 {
+			return false, fmt.Errorf("test %q requires an argument", name)
+		}
+		return compareOrdered(v, args[0], ">")
+	case "lessthan", "lt", "<":
+		if len(args) < 1 {
+			return false, fmt.Errorf("test %q requires an argument", name)
+		}
+		return compareOrdered(v, args[0], "<")
+	}
+	t := &testExpr{name: name}
+	return evalTest(t, v)
+}
+
+func testIn(v, container any) (bool, error) {
+	switch c := container.(type) {
+	case string:
+		s, ok := v.(string)
+		if !ok {
+			return false, nil
+		}
+		return strings.Contains(c, s), nil
+	case []any:
+		for _, it := range c {
+			if valuesEqual(it, v) {
+				return true, nil
+			}
+		}
+		return false, nil
+	case map[string]any:
+		k, ok := v.(string)
+		if !ok {
+			return false, nil
+		}
+		_, ok = c[k]
+		return ok, nil
+	default:
+		return false, nil
+	}
+}
+
+func compareOrdered(a, b any, op string) (bool, error) {
+	af, _, aNum := toNumber(a)
+	bf, _, bNum := toNumber(b)
+	if aNum && bNum {
+		if op == ">" {
+			return af > bf, nil
+		}
+		return af < bf, nil
+	}
+	as, aok := a.(string)
+	bs, bok := b.(string)
+	if aok && bok {
+		if op == ">" {
+			return as > bs, nil
+		}
+		return as < bs, nil
+	}
+	return false, fmt.Errorf("cannot compare %v %s %v", a, op, b)
+}
+
 func evalTest(t *testExpr, v any) (bool, error) {
 	var res bool
 	switch t.name {

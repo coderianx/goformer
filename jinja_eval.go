@@ -246,9 +246,15 @@ func attrGet(base any, name string) (any, error) {
 		}
 		return undefinedValue{name: name}, nil
 	case string:
-		return &boundMethod{recv: x, name: name}, nil
+		if isStringMethod(name) {
+			return &boundMethod{recv: x, name: name}, nil
+		}
+		return undefinedValue{name: name}, nil
 	case []any:
-		return &boundMethod{recv: x, name: name}, nil
+		if name == "count" || name == "index" {
+			return &boundMethod{recv: x, name: name}, nil
+		}
+		return undefinedValue{name: name}, nil
 	case undefinedValue:
 		return nil, fmt.Errorf("%s is undefined", x.name)
 	case nil:
@@ -676,6 +682,14 @@ func argOrNil(args []any, i int) any {
 		return args[i]
 	}
 	return nil
+}
+
+func isStringMethod(name string) bool {
+	switch name {
+	case "strip", "lstrip", "rstrip", "split", "startswith", "endswith", "replace", "lower", "upper", "title", "capitalize":
+		return true
+	}
+	return false
 }
 
 func callStringMethod(s, name string, args []any) (any, error) {

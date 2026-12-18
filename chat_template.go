@@ -88,6 +88,21 @@ func (t *templateAST) render(ctx *evalContext) (string, error) {
 	return sb.String(), nil
 }
 
+func bindLoopVars(scope map[string]any, vars []string, item any) error {
+	if len(vars) == 1 {
+		scope[vars[0]] = item
+		return nil
+	}
+	parts, err := toAnySlice(item)
+	if err != nil || len(parts) != len(vars) {
+		return fmt.Errorf("cannot unpack loop item %v into %d variables", item, len(vars))
+	}
+	for j, nm := range vars {
+		scope[nm] = parts[j]
+	}
+	return nil
+}
+
 func renderNodes(sb *strings.Builder, ctx *evalContext, nodes []tmplNode) error {
 	for _, n := range nodes {
 		switch x := n.(type) {
@@ -128,6 +143,27 @@ func renderNodes(sb *strings.Builder, ctx *evalContext, nodes []tmplNode) error 
 			if err != nil {
 				return err
 			}
+			if x.cond != nil {
+				filtered := make([]any, 0, len(items))
+				fscope := map[string]any{}
+				ctx.push(fscope)
+				for _, item := range items {
+					if err := bindLoopVars(fscope, x.varNames, item); err != nil {
+						ctx.pop()
+						return err
+					}
+					keep, err := x.cond.eval(ctx)
+					if err != nil {
+						ctx.pop()
+						return err
+					}
+					if truthy(keep) {
+						filtered = append(filtered, item)
+					}
+				}
+				ctx.pop()
+				items = filtered
+			}
 			if len(items) == 0 {
 				if err := renderNodes(sb, ctx, x.elseBody); err != nil {
 					return err
@@ -137,17 +173,9 @@ func renderNodes(sb *strings.Builder, ctx *evalContext, nodes []tmplNode) error 
 			scope := map[string]any{}
 			ctx.push(scope)
 			for i, item := range items {
-				if len(x.varNames) == 1 {
-					scope[x.varNames[0]] = item
-				} else {
-					parts, err := toAnySlice(item)
-					if err != nil || len(parts) != len(x.varNames) {
-						ctx.pop()
-						return fmt.Errorf("cannot unpack loop item %v into %d variables", item, len(x.varNames))
-					}
-					for j, nm := range x.varNames {
-						scope[nm] = parts[j]
-					}
+				if err := bindLoopVars(scope, x.varNames, item); err != nil {
+					ctx.pop()
+					return err
 				}
 				scope["loop"] = loopInfo{index0: i, length: len(items)}
 				if err := renderNodes(sb, ctx, x.body); err != nil {

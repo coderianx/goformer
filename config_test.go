@@ -141,6 +141,196 @@ func TestParseModelConfigFamilies(t *testing.T) {
 	}
 }
 
+// TestParseMistralAndPhi3Configs covers the Mistral/Ministral and
+// Phi-3/Phi-3.5/Phi-4/Phi-4-mini configuration surface.
+func TestParseMistralAndPhi3Configs(t *testing.T) {
+	// Ministral-8B style Mistral config: explicit head_dim and sliding_window.
+	cfg, err := parseModelConfig([]byte(`{
+		"architectures":["MistralForCausalLM"],"model_type":"mistral",
+		"hidden_size":4096,"intermediate_size":12288,"num_hidden_layers":36,
+		"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,
+		"vocab_size":131072,"max_position_embeddings":32768,
+		"rope_theta":100000000,"sliding_window":32768,"tie_word_embeddings":false,
+		"rms_norm_eps":1e-5
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ModelType != "mistral" || cfg.Architecture != "MistralForCausalLM" {
+		t.Errorf("mistral family/arch = %q/%q", cfg.ModelType, cfg.Architecture)
+	}
+	if cfg.HeadDim != 128 || cfg.NumKVHeads != 8 || cfg.TieWordEmbeddings || cfg.HiddenAct != "silu" {
+		t.Errorf("mistral derived fields: %+v", cfg)
+	}
+	if !cfg.UseSlidingWindow || cfg.SlidingWindow != 32768 || cfg.RopeTheta != 100000000 || cfg.RMSNormEps != 1e-5 {
+		t.Errorf("mistral sliding/rope/norm: %+v", cfg)
+	}
+
+	// Mistral sliding window is enabled by default but can be disabled
+	// explicitly through use_sliding_window=false.
+	cfg, err = parseModelConfig([]byte(`{
+		"architectures":["MistralForCausalLM"],"model_type":"mistral",
+		"hidden_size":4096,"intermediate_size":14336,"num_hidden_layers":32,
+		"num_attention_heads":32,"num_key_value_heads":8,"vocab_size":32000,
+		"max_position_embeddings":32768,"rope_theta":1000000,
+		"sliding_window":4096,"use_sliding_window":false,"tie_word_embeddings":false,
+		"rms_norm_eps":1e-5
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.UseSlidingWindow || cfg.SlidingWindow != 4096 || cfg.HeadDim != 128 {
+		t.Errorf("mistral explicit use_sliding_window: %+v", cfg)
+	}
+
+	// Phi-3-mini: no rope scaling, GQA-less MHA, default rms_norm_eps 1e-5.
+	cfg, err = parseModelConfig([]byte(`{
+		"architectures":["Phi3ForCausalLM"],"model_type":"phi3",
+		"hidden_size":3072,"intermediate_size":8192,"num_hidden_layers":32,
+		"num_attention_heads":32,"num_key_value_heads":32,"vocab_size":32064,
+		"max_position_embeddings":4096,"rope_theta":10000,
+		"sliding_window":2047,"tie_word_embeddings":false,
+		"attention_bias":false,"hidden_act":"silu"
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ModelType != "phi3" || cfg.Architecture != "Phi3ForCausalLM" || cfg.HeadDim != 96 {
+		t.Errorf("phi3-mini family/headDim: %+v", cfg)
+	}
+	if cfg.RMSNormEps != 1e-5 || !cfg.UseSlidingWindow || cfg.SlidingWindow != 2047 {
+		t.Errorf("phi3-mini defaults: %+v", cfg)
+	}
+	if cfg.TieWordEmbeddings || cfg.RopeScaling != nil || cfg.PartialRotaryFactor != 1.0 {
+		t.Errorf("phi3-mini flags: %+v", cfg)
+	}
+
+	// Phi-4-mini: partial rotary LongRoPE with original max positions, tied
+	// embeddings and a large sliding window.
+	cfg, err = parseModelConfig([]byte(`{
+		"architectures":["Phi3ForCausalLM"],"model_type":"phi3",
+		"hidden_size":3072,"intermediate_size":8192,"num_hidden_layers":32,
+		"num_attention_heads":24,"num_key_value_heads":8,"vocab_size":200064,
+		"max_position_embeddings":131072,"original_max_position_embeddings":4096,
+		"partial_rotary_factor":0.75,"rope_theta":10000,
+		"rope_scaling":{"type":"longrope","short_factor":[1,1,1,1],"long_factor":[1,1.1,1.2,1.3]},
+		"sliding_window":262144,"tie_word_embeddings":true,
+		"attention_bias":false,"hidden_act":"silu"
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HeadDim != 128 || cfg.NumKVHeads != 8 || cfg.PartialRotaryFactor != 0.75 {
+		t.Errorf("phi4-mini dimensions: %+v", cfg)
+	}
+	rs := cfg.RopeScaling
+	if rs == nil || rs.Type != "longrope" || rs.OriginalMaxPosition != 4096 || !rs.OriginalExplicit {
+		t.Fatalf("phi4-mini rope scaling = %+v", rs)
+	}
+	if len(rs.ShortFactor) != 4 || len(rs.LongFactor) != 4 || rs.ShortFactor[0] != 1 || rs.LongFactor[3] != 1.3 {
+		t.Errorf("phi4-mini longrope factors = short %v long %v", rs.ShortFactor, rs.LongFactor)
+	}
+	if cfg.SlidingWindow != 262144 || !cfg.UseSlidingWindow || !cfg.TieWordEmbeddings {
+		t.Errorf("phi4-mini sliding/tie: %+v", cfg)
+	}
+
+	// original_max_position_embeddings may also live inside rope_scaling.
+	cfg, err = parseModelConfig([]byte(`{
+		"architectures":["Phi3ForCausalLM"],"model_type":"phi3",
+		"hidden_size":64,"intermediate_size":128,"num_hidden_layers":2,
+		"num_attention_heads":4,"vocab_size":100,"max_position_embeddings":8192,
+		"rope_scaling":{"type":"longrope","original_max_position_embeddings":2048,
+			"short_factor":[1,1,1,1],"long_factor":[2,2,2,2]}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RopeScaling == nil || cfg.RopeScaling.OriginalMaxPosition != 2048 {
+		t.Errorf("rope_scaling original_max_position_embeddings = %+v", cfg.RopeScaling)
+	}
+
+	// Phi-4: plain RoPE at theta 250000, GQA 40/10, no sliding window.
+	cfg, err = parseModelConfig([]byte(`{
+		"architectures":["Phi3ForCausalLM"],"model_type":"phi3",
+		"hidden_size":5120,"intermediate_size":17920,"num_hidden_layers":40,
+		"num_attention_heads":40,"num_key_value_heads":10,"vocab_size":100352,
+		"max_position_embeddings":16384,"original_max_position_embeddings":16384,
+		"rope_theta":250000,"tie_word_embeddings":false,"attention_bias":false
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HeadDim != 128 || cfg.NumKVHeads != 10 || cfg.RopeScaling != nil || cfg.SlidingWindow != 0 {
+		t.Errorf("phi4 config: %+v", cfg)
+	}
+	if cfg.RopeTheta != 250000 || cfg.MaxPosition != 16384 || cfg.HiddenAct != "silu" {
+		t.Errorf("phi4 rope/max/act: %+v", cfg)
+	}
+}
+
+// TestLongRoPE verifies LongRoPE inverse frequencies and attention scaling
+// against transformers 4.52.4 / Phi-4-mini checkpoint values.
+func TestLongRoPE(t *testing.T) {
+	if got, want := longropeAttentionScale(131072, 4096), float32(1.1902380714238083); math.Abs(float64(got-want)) > 1e-6 {
+		t.Errorf("longrope attention scale = %v, want %v", got, want)
+	}
+	if longropeAttentionScale(131072, 131072) != 1 || longropeAttentionScale(4096, 131072) != 1 {
+		t.Error("longrope attention scale should be 1 when max_pos <= original_max_pos")
+	}
+
+	shortInv, err := computeLongropeInvFreq(10000, 8, []float64{1.0, 1.5, 2.0, 2.5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []float64{1.0, 0.06666666666666667, 0.005, 0.0004}; !almostEqualSlice(shortInv, want, 1e-6) {
+		t.Errorf("short inv = %v, want %v", shortInv, want)
+	}
+	longInv, err := computeLongropeInvFreq(10000, 8, []float64{2.0, 2.5, 3.0, 3.5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []float64{0.5, 0.04, 0.0033333333333333335, 0.00028571428571428574}; !almostEqualSlice(longInv, want, 1e-6) {
+		t.Errorf("long inv = %v, want %v", longInv, want)
+	}
+
+	// Real Phi-4-mini factors (48 entries for rotary dim 96).
+	phi4MiniShort := make([]float64, 48)
+	for i := range phi4MiniShort {
+		phi4MiniShort[i] = 1.0
+	}
+	phi4MiniLong := []float64{
+		1, 1.118320672, 1.250641126, 1.398617824, 1.564103225, 1.74916897, 1.956131817, 2.187582649,
+		2.446418898, 2.735880826, 3.059592084, 3.421605075, 3.826451687, 4.279200023, 4.785517845,
+		5.351743533, 5.984965424, 6.693110555, 7.485043894, 8.370679318, 9.36110372, 10.4687158,
+		11.70738129, 13.09260651, 14.64173252, 16.37415215, 18.31155283, 20.47818807, 22.90118105,
+		25.61086418, 28.64115884, 32.03, 32.1, 32.13, 32.23, 32.6, 32.61, 32.64, 32.66, 32.7, 32.71,
+		32.93, 32.97, 33.28, 33.49, 33.5, 44.16, 47.77,
+	}
+	shortInv, err = computeLongropeInvFreq(10000, 96, phi4MiniShort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(shortInv) != 48 || !almostEqualSlice(shortInv[:3], []float64{1.0, 0.8254041852680185, 0.6812920690579614}, 1e-6) ||
+		!almostEqualSlice(shortInv[46:], []float64{0.0001467799267622069, 0.00012115276586285887}, 1e-6) {
+		t.Errorf("phi4-mini short inv = %v", shortInv)
+	}
+	longInv, err = computeLongropeInvFreq(10000, 96, phi4MiniLong)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(longInv) != 48 || !almostEqualSlice(longInv[:3], []float64{1.0, 0.738074691753546, 0.5447542503555582}, 1e-6) ||
+		!almostEqualSlice(longInv[46:], []float64{3.3238208053035984e-06, 2.536168429199474e-06}, 1e-6) {
+		t.Errorf("phi4-mini long inv = %v", longInv)
+	}
+
+	if _, err := computeLongropeInvFreq(10000, 8, []float64{1, 2}); err == nil {
+		t.Error("longrope with wrong factor count accepted")
+	}
+	if _, err := computeLongropeInvFreq(10000, 8, []float64{1, 0, 1, 1}); err == nil {
+		t.Error("longrope with zero factor accepted")
+	}
+}
+
 func TestParseModelConfigErrors(t *testing.T) {
 	for _, s := range []string{`not json`, `{"architectures":["UnknownForCausalLM"],"model_type":"unknown"}`} {
 		if _, err := parseModelConfig([]byte(s)); err == nil {
@@ -153,6 +343,9 @@ func TestParseModelConfigErrors(t *testing.T) {
 		`{"architectures":["LlamaForCausalLM"],"model_type":"llama","hidden_size":63,"intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":4,"head_dim":7,"vocab_size":100}`,
 		`{"architectures":["LlamaForCausalLM"],"model_type":"llama","hidden_size":64,"intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":4,"vocab_size":100,"rope_scaling":{"rope_type":"dynamic","factor":2}}`,
 		`{"architectures":["LlamaForCausalLM"],"model_type":"llama","hidden_size":64,"intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":4,"vocab_size":100,"rope_scaling":{"rope_type":"linear"}}`,
+		`{"architectures":["Phi3ForCausalLM"],"model_type":"phi3","hidden_size":64,"intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":4,"vocab_size":100,"rope_scaling":{"type":"longrope","short_factor":[1,1,1,1]}}`,
+		`{"architectures":["Phi3ForCausalLM"],"model_type":"phi3","hidden_size":64,"intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":4,"vocab_size":100,"rope_scaling":{"type":"longrope","long_factor":[1,1,1,1]}}`,
+		`{"architectures":["Phi3ForCausalLM"],"model_type":"phi3","hidden_size":64,"intermediate_size":128,"num_hidden_layers":2,"num_attention_heads":4,"head_dim":16,"partial_rotary_factor":0.5625,"vocab_size":100}`,
 	}
 	for _, s := range invalids {
 		if _, err := parseModelConfig([]byte(s)); err == nil {
@@ -249,7 +442,7 @@ func equalInts(a, b []int) bool {
 
 func TestArchitectureRegistry(t *testing.T) {
 	got := supportedModelTypes()
-	want := []string{"gemma2", "gemma3", "llama", "qwen2", "qwen3"}
+	want := []string{"gemma2", "gemma3", "llama", "mistral", "phi3", "qwen2", "qwen3"}
 	if len(got) != len(want) {
 		t.Fatalf("supportedModelTypes = %v, want %v", got, want)
 	}

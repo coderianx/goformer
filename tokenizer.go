@@ -1,6 +1,7 @@
 package goformer
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -33,10 +34,14 @@ type Tokenizer struct {
 	addedByContent map[string]*addedToken
 	addedByFirst   [256][]*addedToken
 
-	normalizer    normalizer
-	preTokenizer  preTokenizer
-	postProcessor postProcessor
-	decoder       tokenDecoder
+	normalizer      normalizer
+	preTokenizer    preTokenizer
+	postProcessor   postProcessor
+	decoder         tokenDecoder
+	decoderFinalize decoderFinalizer
+	stripContent    []byte
+	stripStart      int
+	stripStop       int
 
 	bosToken string
 	eosToken string
@@ -190,8 +195,16 @@ func loadTokenizerFromDir(dir string) (*Tokenizer, error) {
 	if t.postProcessor, err = parsePostProcessor(tj.PostProcessor); err != nil {
 		return nil, fmt.Errorf("tokenizer.json post_processor: %w", err)
 	}
-	if t.decoder, err = parseDecoder(tj.Decoder); err != nil {
+	decRes, err := parseDecoder(tj.Decoder)
+	if err != nil {
 		return nil, fmt.Errorf("tokenizer.json decoder: %w", err)
+	}
+	t.decoder = decRes.tok
+	t.decoderFinalize = decRes.finalize
+	if decRes.strip {
+		t.stripContent = decRes.stripData
+		t.stripStart = decRes.stripFrom
+		t.stripStop = decRes.stripTo
 	}
 
 	// Special token metadata from tokenizer_config.json.
@@ -485,8 +498,10 @@ func (t *Tokenizer) encode(text string, addSpecialTokens bool) []int {
 		return nil
 	}
 	ids := make([]int, 0, len(text)/3+8)
+	atStart := true // the next normal chunk starts at the beginning of the input
 	for _, ch := range t.splitAdded(text) {
 		if ch.added != nil {
+			atStart = false
 			ids = append(ids, ch.added.ID)
 			continue
 		}
@@ -499,10 +514,11 @@ func (t *Tokenizer) encode(text string, addSpecialTokens bool) []int {
 		}
 		var pieces []string
 		if t.preTokenizer != nil {
-			pieces = t.preTokenizer.preTokenize(normText)
+			pieces = t.preTokenizer.preTokenize(normText, atStart)
 		} else {
 			pieces = []string{normText}
 		}
+		atStart = false
 		for _, p := range pieces {
 			if p == "" {
 				continue
@@ -538,6 +554,9 @@ func (t *Tokenizer) Decode(ids []int, opts ...DecodeOption) string {
 		}
 	}
 	b := t.decodeBytes(ids, cfg.skipSpecialTokens)
+	if t.decoderFinalize != nil {
+		b = t.decoderFinalize(b)
+	}
 	s := string(b)
 	if !utf8.ValidString(s) {
 		s = strings.ToValidUTF8(s, "\uFFFD")
@@ -564,18 +583,27 @@ func cleanUpTokenizationSpaces(s string) string {
 }
 
 func (t *Tokenizer) appendDecodedToken(out []byte, id int, skipSpecial bool) []byte {
-	if a, ok := t.addedByID[id]; ok {
-		if skipSpecial && a.Special {
+	if a, ok := t.addedByID[id]; ok && a.Special {
+		if skipSpecial {
 			return out
 		}
+		// Special tokens are emitted verbatim, bypassing the decoder.
 		return append(out, a.Content...)
 	}
-	if id < 0 || id >= len(t.idToToken) {
-		return out
-	}
-	tok := t.idToToken[id]
-	if tok == "" {
-		return out
+	var tok string
+	if a, ok := t.addedByID[id]; ok {
+		// Non-special added tokens are decoded like regular vocabulary tokens
+		// (for example Gemma tokenizers register some learned tokens such as
+		// "▁▁" as non-special added tokens).
+		tok = a.Content
+	} else {
+		if id < 0 || id >= len(t.idToToken) {
+			return out
+		}
+		tok = t.idToToken[id]
+		if tok == "" {
+			return out
+		}
 	}
 	if t.decoder != nil {
 		return append(out, t.decoder.decodeToken(tok)...)
@@ -593,11 +621,15 @@ func (t *Tokenizer) decodeBytes(ids []int, skipSpecial bool) []byte {
 
 // textStreamDecoder incrementally decodes token IDs, holding back incomplete
 // UTF-8 sequences until they are completed by following tokens. Invalid byte
-// sequences are rendered as U+FFFD replacement characters.
+// sequences are rendered as U+FFFD replacement characters. A leading Strip
+// decoder (e.g. SentencePiece-style tokenizers) is applied incrementally.
 type textStreamDecoder struct {
 	t           *Tokenizer
 	skipSpecial bool
 	pending     []byte
+
+	prefixStripped int
+	prefixDone     bool
 }
 
 func (d *textStreamDecoder) add(id int) string {
@@ -609,38 +641,115 @@ func (d *textStreamDecoder) flush() string {
 	return d.decode(true)
 }
 
+// stripLeading removes up to stripStart leading copies of the tokenizer's
+// strip content from the start of the stream.
+func (d *textStreamDecoder) stripLeading(b []byte, final bool) ([]byte, bool) {
+	content := d.t.stripContent
+	if d.prefixDone || len(content) == 0 || d.t.stripStart == 0 {
+		d.prefixDone = true
+		return b, true
+	}
+	for d.prefixStripped < d.t.stripStart {
+		if len(b) == 0 {
+			if final {
+				d.prefixDone = true
+				break
+			}
+			return b, false // wait for more bytes
+		}
+		if len(b) < len(content) && bytes.HasPrefix(content, b) && !final {
+			return b, false
+		}
+		if bytes.HasPrefix(b, content) {
+			b = b[len(content):]
+			d.prefixStripped++
+			continue
+		}
+		// Stream does not start with the strip content: stop trying.
+		d.prefixStripped = d.t.stripStart
+		break
+	}
+	d.prefixDone = true
+	return b, true
+}
+
 func (d *textStreamDecoder) decode(final bool) string {
 	b := d.pending
 	if len(b) == 0 {
+		if final {
+			d.pending = nil
+		}
 		return ""
+	}
+	// Apply a leading Strip incrementally so streaming matches Decode.
+	if stripped, ready := d.stripLeading(b, final); !ready {
+		d.pending = b
+		return ""
+	} else {
+		b = stripped
+	}
+	if len(b) == 0 {
+		d.pending = d.pending[:0]
+		return ""
+	}
+	stripContent := d.t.stripContent
+	hasStripTail := d.t.stripStop > 0 && len(stripContent) > 0
+	if final && hasStripTail {
+		for i := 0; i < d.t.stripStop; i++ {
+			if bytes.HasSuffix(b, stripContent) {
+				b = b[:len(b)-len(stripContent)]
+			} else {
+				break
+			}
+		}
+		if len(b) == 0 {
+			d.pending = d.pending[:0]
+			return ""
+		}
+	}
+	work := b
+	var hold []byte
+	if !final && hasStripTail {
+		// Hold back enough trailing bytes that a trailing Strip can still be
+		// applied when the stream ends; otherwise already-emitted text could
+		// not be retracted.
+		maxTail := d.t.stripStop * len(stripContent)
+		if len(work) > maxTail {
+			cut := len(work) - maxTail
+			hold = work[cut:]
+			work = work[:cut]
+		} else {
+			hold = work
+			work = nil
+		}
 	}
 	var sb strings.Builder
 	i := 0
-	for i < len(b) {
-		c := b[i]
+	for i < len(work) {
+		c := work[i]
 		if c < utf8.RuneSelf {
 			sb.WriteByte(c)
 			i++
 			continue
 		}
-		if !utf8.FullRune(b[i:]) {
+		if !utf8.FullRune(work[i:]) {
 			if !final {
 				break
 			}
 			// Incomplete trailing sequence: replace it like Decode does.
-			sb.WriteString(strings.ToValidUTF8(string(b[i:]), "\uFFFD"))
-			i = len(b)
+			sb.WriteString(strings.ToValidUTF8(string(work[i:]), "\uFFFD"))
+			i = len(work)
 			break
 		}
-		r, sz := utf8.DecodeRune(b[i:])
+		r, sz := utf8.DecodeRune(work[i:])
 		if r == utf8.RuneError && sz == 1 {
 			// Consume a maximal run of invalid bytes and emit one replacement.
 			j := i
-			for j < len(b) {
-				if b[j] < utf8.RuneSelf || !utf8.FullRune(b[j:]) {
+			for j < len(work) {
+				if work[j] < utf8.RuneSelf || !utf8.FullRune(work[j:]) {
 					break
 				}
-				r2, sz2 := utf8.DecodeRune(b[j:])
+				r2, sz2 := utf8.DecodeRune(work[j:])
 				if r2 != utf8.RuneError || sz2 != 1 {
 					break
 				}
@@ -650,9 +759,17 @@ func (d *textStreamDecoder) decode(final bool) string {
 			i = j
 			continue
 		}
-		sb.Write(b[i : i+sz])
+		sb.Write(work[i : i+sz])
 		i += sz
 	}
-	d.pending = append(d.pending[:0], b[i:]...)
+	rem := work[i:]
+	if len(rem) > 0 || len(hold) > 0 {
+		next := make([]byte, 0, len(rem)+len(hold))
+		next = append(next, rem...)
+		next = append(next, hold...)
+		d.pending = next
+	} else {
+		d.pending = d.pending[:0]
+	}
 	return sb.String()
 }

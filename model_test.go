@@ -27,7 +27,7 @@ func modelLogits(t *testing.T, m *CausalLM, ids []int) []float32 {
 }
 
 func TestSyntheticModels(t *testing.T) {
-	families := []string{"qwen2", "llama", "qwen3", "gemma2", "gemma3cg"}
+	families := []string{"qwen2", "llama", "qwen3", "mistral", "phi3", "gemma2", "gemma3cg"}
 	for _, family := range families {
 		t.Run(family, func(t *testing.T) {
 			dir := writeSyntheticModelDir(t, family, "F32")
@@ -141,8 +141,13 @@ func TestSyntheticModels(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(out5) != len(prompt)+2 {
-				t.Fatalf("early stop generated %d tokens, want 2", len(out5)-len(prompt))
+			// If the model chose EOS earlier, the full greedy run is shorter than 2.
+			wantEarly := 2
+			if len(out)-len(prompt) < wantEarly {
+				wantEarly = len(out) - len(prompt)
+			}
+			if len(out5) != len(prompt)+wantEarly {
+				t.Fatalf("early stop generated %d tokens, want %d", len(out5)-len(prompt), wantEarly)
 			}
 
 			// Sliding-window attention is exercised by a prompt longer than window=4.
@@ -358,7 +363,7 @@ func TestConcurrentGenerate(t *testing.T) {
 }
 
 func TestPrefillMatchesSequential(t *testing.T) {
-	for _, family := range []string{"qwen2", "llama", "qwen3", "gemma2", "gemma3cg"} {
+	for _, family := range []string{"qwen2", "llama", "qwen3", "mistral", "phi3", "gemma2", "gemma3cg"} {
 		t.Run(family, func(t *testing.T) {
 			dir := writeSyntheticModelDir(t, family, "F32")
 			m, err := LoadModel(dir)
@@ -369,6 +374,12 @@ func TestPrefillMatchesSequential(t *testing.T) {
 			// Length 21 exercises multiple prefill chunks and a partial tail;
 			// then one more token exercises KV cache reuse after prefill.
 			ids := []int{5, 10, 65, 70, 72, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100, 33, 40, 41, 42, 43, 44}
+			if family == "phi3" {
+				// Keep the sequence at/below the synthetic LongRoPE switch point
+				// (16) so batched prefill and sequential decode use the same
+				// RoPE frequencies; crossing behavior is tested separately.
+				ids = ids[:9]
+			}
 			batchLogits := modelLogits(t, m, ids)
 			batchNext := modelLogits(t, m, append(append([]int{}, ids...), 45))
 
@@ -403,5 +414,55 @@ func TestPrefillMatchesSequential(t *testing.T) {
 				t.Fatalf("post-prefill decode logits differ: max diff %v at %d", diff, at)
 			}
 		})
+	}
+}
+
+// TestPhi3LongRoPEBoundary verifies that generation switches from LongRoPE
+// short factors to long factors when the sequence crosses
+// original_max_position_embeddings (16 in the synthetic phi3 fixture). The
+// expected tokens come from recomputing the full sequence at every step (the
+// same semantics as Phi3ForCausalLM's cache invalidation in transformers).
+func TestPhi3LongRoPEBoundary(t *testing.T) {
+	dir := writeSyntheticModelDir(t, "phi3", "F32")
+	cpu, err := LoadModel(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cpu.Close()
+
+	prompt := []int{5, 10, 65, 70, 72, 101, 108, 108, 111} // 9 tokens, below switch point 16
+	const steps = 14                                       // final sequence length 23 > 16
+	seq := append([]int(nil), prompt...)
+	want := make([]int, 0, steps)
+	for i := 0; i < steps; i++ {
+		logits := modelLogits(t, cpu, seq)
+		tok := argmaxFloat32(logits)
+		want = append(want, tok)
+		seq = append(seq, tok)
+	}
+
+	devices := []string{"cpu"}
+	if len(AvailableDevices()) > 0 {
+		devices = append(devices, "cuda")
+	}
+	for _, dev := range devices {
+		m := cpu
+		if dev == "cuda" {
+			m, err = LoadModel(dir, WithDevice("cuda"))
+			if err != nil {
+				t.Fatalf("load cuda model: %v", err)
+			}
+		}
+		out, err := m.Generate(prompt, WithMaxNewTokens(steps), WithDoSample(false), WithRepetitionPenalty(1.0))
+		if dev == "cuda" {
+			m.Close()
+		}
+		if err != nil {
+			t.Fatalf("%s Generate: %v", dev, err)
+		}
+		got := out[len(prompt):]
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s LongRoPE boundary generation mismatch:\n got %v\nwant %v", dev, got, want)
+		}
 	}
 }
