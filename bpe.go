@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -103,6 +104,13 @@ type bpeModel struct {
 	ignoreMerges bool
 	unkToken     string
 	byteTokenIDs [256]int32
+
+	// scoreMode enables SentencePiece-style merging with GGUF token scores
+	// instead of an explicit merge rank table (used by GGUF "llama"
+	// tokenizers such as Mistral and Phi-3/3.5).
+	scoreMode bool
+	scores    []float64
+	idToken   []string
 }
 
 func parseBPEModel(raw json.RawMessage) (*bpeModel, error) {
@@ -179,6 +187,110 @@ func parseBPEModel(raw json.RawMessage) (*bpeModel, error) {
 	return b, nil
 }
 
+// newBPEModelFromParts builds a BPE model from a vocabulary and merge strings
+// (the same representation as tokenizer.json's BPE model).
+func newBPEModelFromParts(vocab map[string]int, merges []string, byteFallback, fuseUnk, ignoreMerges bool, unkToken string) *bpeModel {
+	b := &bpeModel{
+		vocab:        vocab,
+		merges:       make(map[[2]int32]mergeInfo),
+		byteFallback: byteFallback,
+		fuseUnk:      fuseUnk,
+		ignoreMerges: ignoreMerges,
+		unkToken:     unkToken,
+	}
+	for i := 0; i < 256; i++ {
+		b.byteTokenIDs[i] = -1
+	}
+	for _, s := range merges {
+		a, c, ok := strings.Cut(s, " ")
+		if !ok {
+			continue
+		}
+		idA, okA := vocab[a]
+		idB, okB := vocab[c]
+		idM, okM := vocab[a+c]
+		if !okA || !okB || !okM {
+			continue
+		}
+		key := [2]int32{int32(idA), int32(idB)}
+		if _, exists := b.merges[key]; !exists {
+			b.merges[key] = mergeInfo{rank: int32(len(b.merges)), merged: int32(idM)}
+		}
+	}
+	for i := 0; i < 256; i++ {
+		tok := fmt.Sprintf("<0x%02X>", i)
+		if id, ok := vocab[tok]; ok {
+			b.byteTokenIDs[i] = int32(id)
+		}
+	}
+	return b
+}
+
+// newScoreBPEFromParts builds a SentencePiece-style BPE model that merges the
+// adjacent pair whose concatenated token has the highest score. This matches
+// Hugging Face BPE merges exported from SentencePiece models when scores are
+// decoded from GGUF tokenizer metadata.
+func newScoreBPEFromParts(vocab map[string]int, scores []float64, idToken []string, byteFallback, fuseUnk bool, unkToken string) *bpeModel {
+	b := &bpeModel{
+		vocab:        vocab,
+		merges:       make(map[[2]int32]mergeInfo),
+		byteFallback: byteFallback,
+		fuseUnk:      fuseUnk,
+		unkToken:     unkToken,
+		scoreMode:    true,
+		scores:       scores,
+		idToken:      idToken,
+	}
+	for i := 0; i < 256; i++ {
+		b.byteTokenIDs[i] = -1
+	}
+	for i := 0; i < 256; i++ {
+		tok := fmt.Sprintf("<0x%02X>", i)
+		if id, ok := vocab[tok]; ok {
+			b.byteTokenIDs[i] = int32(id)
+		}
+	}
+	return b
+}
+
+func (b *bpeModel) tokenizeScore(syms []int32, dst []int) []int {
+	for len(syms) >= 2 {
+		bestScore := math.Inf(-1)
+		bestPos := -1
+		var bestID int32 = -1
+		for i := 0; i+1 < len(syms); i++ {
+			a, c := syms[i], syms[i+1]
+			if int(a) >= len(b.idToken) || int(c) >= len(b.idToken) {
+				continue
+			}
+			sa, sc := b.idToken[a], b.idToken[c]
+			if sa == "" || sc == "" {
+				continue
+			}
+			id, ok := b.vocab[sa+sc]
+			if !ok || id < 0 || id >= len(b.scores) {
+				continue
+			}
+			score := b.scores[id]
+			if score > bestScore {
+				bestScore = score
+				bestPos = i
+				bestID = int32(id)
+			}
+		}
+		if bestPos < 0 {
+			break
+		}
+		syms[bestPos] = bestID
+		copy(syms[bestPos+1:], syms[bestPos+2:])
+		syms = syms[:len(syms)-1]
+	}
+	for _, id := range syms {
+		dst = append(dst, int(id))
+	}
+	return dst
+}
+
 // tokenize applies the BPE model to one pre-tokenized piece and appends the
 // resulting token IDs to dst.
 func (b *bpeModel) tokenize(piece string, dst []int, unkID int) []int {
@@ -219,6 +331,10 @@ func (b *bpeModel) tokenize(piece string, dst []int, unkID int) []int {
 	}
 	if len(syms) == 0 {
 		return dst
+	}
+
+	if b.scoreMode {
+		return b.tokenizeScore(syms, dst)
 	}
 
 	// Iteratively merge the lowest-rank adjacent pair.

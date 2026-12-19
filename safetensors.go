@@ -17,6 +17,14 @@ const (
 	dtypeF32
 	dtypeF16
 	dtypeBF16
+	dtypeQ4_0
+	dtypeQ4_1
+	dtypeQ5_0
+	dtypeQ5_1
+	dtypeQ8_0
+	dtypeQ4_K
+	dtypeQ5_K
+	dtypeQ6_K
 )
 
 func (d weightDType) size() int {
@@ -27,6 +35,34 @@ func (d weightDType) size() int {
 		return 2
 	}
 	return 0
+}
+
+func (d weightDType) String() string {
+	switch d {
+	case dtypeF32:
+		return "F32"
+	case dtypeF16:
+		return "F16"
+	case dtypeBF16:
+		return "BF16"
+	case dtypeQ4_0:
+		return "Q4_0"
+	case dtypeQ4_1:
+		return "Q4_1"
+	case dtypeQ5_0:
+		return "Q5_0"
+	case dtypeQ5_1:
+		return "Q5_1"
+	case dtypeQ8_0:
+		return "Q8_0"
+	case dtypeQ4_K:
+		return "Q4_K"
+	case dtypeQ5_K:
+		return "Q5_K"
+	case dtypeQ6_K:
+		return "Q6_K"
+	}
+	return "UNKNOWN"
 }
 
 func parseWeightDType(s string) (weightDType, error) {
@@ -52,6 +88,18 @@ type tensor struct {
 
 	f32 []float32 // set for dtypeF32
 	u16 []uint16  // set for dtypeF16 and dtypeBF16
+
+	// rowOrder optionally maps each logical row to a source row in raw/f32/u16.
+	// It is used for GGUF Llama checkpoints whose Q/K projection rows are
+	// stored in llama.cpp's permuted RoPE layout. nil means identity.
+	rowOrder []int32
+}
+
+func (t *tensor) rowIndex(r int) int {
+	if t.rowOrder == nil {
+		return r
+	}
+	return int(t.rowOrder[r])
 }
 
 func (t *tensor) numel() int {

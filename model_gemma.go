@@ -52,11 +52,12 @@ type gemmaModel struct {
 	finalSoftcap float32
 	embedScale   float32
 	isGemma3     bool
+	normAddOne   bool
 	act          string
 }
 
 func newGemmaModel(cfg *modelConfig, ws *weightStore) (*gemmaModel, error) {
-	m := &gemmaModel{cfg: cfg, isGemma3: cfg.ModelType == "gemma3"}
+	m := &gemmaModel{cfg: cfg, isGemma3: cfg.ModelType == "gemma3", normAddOne: !cfg.NormStoredWithOne}
 	hidden := cfg.HiddenSize
 	inter := cfg.IntermediateSize
 	headDim := cfg.HeadDim
@@ -253,17 +254,17 @@ func (m *gemmaModel) prefillChunkCPU(tokens []int, startPos int, st *runState) e
 		}
 		// Attention block.
 		copy(p.residual[:hC], p.x[:hC])
-		rmsNormRows(p.x[:hC], l.inputNorm, p.xn[:hC], C, m.hidden, m.normEps, true)
+		rmsNormRows(p.x[:hC], l.inputNorm, p.xn[:hC], C, m.hidden, m.normEps, m.normAddOne)
 		matmulCPU(l.qW, p.xn[:hC], nil, p.q[:qC], m.qDim, m.hidden, C)
 		if m.isGemma3 {
-			rmsNormHeadsRows(p.q[:qC], l.qNorm, m.numHeads, m.headDim, C, m.normEps, true)
+			rmsNormHeadsRows(p.q[:qC], l.qNorm, m.numHeads, m.headDim, C, m.normEps, m.normAddOne)
 		}
 		for c := 0; c < C; c++ {
 			applyRoPEHeads(p.q[c*m.qDim:(c+1)*m.qDim], m.numHeads, m.headDim, m.ropeDim, startPos+c, inv, ropeScale)
 		}
 		matmulCPU(l.kW, p.xn[:hC], nil, p.kTmp[:kvC], m.kvDim, m.hidden, C)
 		if m.isGemma3 {
-			rmsNormHeadsRows(p.kTmp[:kvC], l.kNorm, m.numKV, m.headDim, C, m.normEps, true)
+			rmsNormHeadsRows(p.kTmp[:kvC], l.kNorm, m.numKV, m.headDim, C, m.normEps, m.normAddOne)
 		}
 		for c := 0; c < C; c++ {
 			applyRoPEHeads(p.kTmp[c*m.kvDim:(c+1)*m.kvDim], m.numKV, m.headDim, m.ropeDim, startPos+c, inv, ropeScale)
@@ -279,23 +280,23 @@ func (m *gemmaModel) prefillChunkCPU(tokens []int, startPos int, st *runState) e
 		}
 		attentionChunkCPU(p.q[:qC], p.attn[:qC], st.kCache[li], st.vCache[li], m.numHeads, m.numKV, m.headDim, startPos, C, window, m.attnScale, m.attnSoftcap, st.scores)
 		matmulCPU(l.oW, p.attn[:qC], nil, p.tmp[:hC], m.hidden, m.qDim, C)
-		rmsNormRows(p.tmp[:hC], l.postAttnNorm, p.tmp[:hC], C, m.hidden, m.normEps, true)
+		rmsNormRows(p.tmp[:hC], l.postAttnNorm, p.tmp[:hC], C, m.hidden, m.normEps, m.normAddOne)
 		copy(p.x[:hC], p.residual[:hC])
 		addInPlace(p.x[:hC], p.tmp[:hC])
 
 		// MLP block.
 		copy(p.residual[:hC], p.x[:hC])
-		rmsNormRows(p.x[:hC], l.preFFNorm, p.xn[:hC], C, m.hidden, m.normEps, true)
+		rmsNormRows(p.x[:hC], l.preFFNorm, p.xn[:hC], C, m.hidden, m.normEps, m.normAddOne)
 		matmulCPU(l.gateW, p.xn[:hC], nil, p.gate[:interC], m.inter, m.hidden, C)
 		matmulCPU(l.upW, p.xn[:hC], nil, p.up[:interC], m.inter, m.hidden, C)
 		applyActivation(p.gate[:interC], m.act)
 		mulInPlace(p.gate[:interC], p.gate[:interC], p.up[:interC])
 		matmulCPU(l.downW, p.gate[:interC], nil, p.tmp[:hC], m.hidden, m.inter, C)
-		rmsNormRows(p.tmp[:hC], l.postFFNorm, p.tmp[:hC], C, m.hidden, m.normEps, true)
+		rmsNormRows(p.tmp[:hC], l.postFFNorm, p.tmp[:hC], C, m.hidden, m.normEps, m.normAddOne)
 		copy(p.x[:hC], p.residual[:hC])
 		addInPlace(p.x[:hC], p.tmp[:hC])
 	}
-	rmsNormRows(p.x[:hC], m.norm, p.x[:hC], C, m.hidden, m.normEps, true)
+	rmsNormRows(p.x[:hC], m.norm, p.x[:hC], C, m.hidden, m.normEps, m.normAddOne)
 	copy(st.x, p.x[(C-1)*m.hidden:C*m.hidden])
 	return nil
 }
@@ -309,7 +310,7 @@ func (m *gemmaModel) forwardTokenCPU(tokenID, pos int, st *runState) {
 
 		// --- Attention block ---
 		copy(st.residual, st.x)
-		rmsNorm(st.x, l.inputNorm, st.xn, m.normEps, true)
+		rmsNorm(st.x, l.inputNorm, st.xn, m.normEps, m.normAddOne)
 
 		inv, ropeScale := m.globalInv, m.globalRopeScale
 		if l.useLocalRope {
@@ -318,14 +319,14 @@ func (m *gemmaModel) forwardTokenCPU(tokenID, pos int, st *runState) {
 
 		l.qW.matvec(st.xn, st.q)
 		if m.isGemma3 {
-			rmsNormHeads(st.q, l.qNorm, m.numHeads, m.headDim, m.normEps, true)
+			rmsNormHeads(st.q, l.qNorm, m.numHeads, m.headDim, m.normEps, m.normAddOne)
 		}
 		applyRoPEHeads(st.q, m.numHeads, m.headDim, m.ropeDim, pos, inv, ropeScale)
 
 		kSlice := st.kCache[li][pos*m.kvDim : (pos+1)*m.kvDim]
 		l.kW.matvec(st.xn, kSlice)
 		if m.isGemma3 {
-			rmsNormHeads(kSlice, l.kNorm, m.numKV, m.headDim, m.normEps, true)
+			rmsNormHeads(kSlice, l.kNorm, m.numKV, m.headDim, m.normEps, m.normAddOne)
 		}
 		applyRoPEHeads(kSlice, m.numKV, m.headDim, m.ropeDim, pos, inv, ropeScale)
 
@@ -338,23 +339,23 @@ func (m *gemmaModel) forwardTokenCPU(tokenID, pos int, st *runState) {
 		}
 		attentionDecode(st.q, st.attn, st.kCache[li], st.vCache[li], m.numHeads, m.numKV, m.headDim, pos, window, m.attnScale, m.attnSoftcap, st.scores)
 		l.oW.matvec(st.attn, st.tmp)
-		rmsNorm(st.tmp, l.postAttnNorm, st.tmp, m.normEps, true)
+		rmsNorm(st.tmp, l.postAttnNorm, st.tmp, m.normEps, m.normAddOne)
 		copy(st.x, st.residual)
 		addInPlace(st.x, st.tmp)
 
 		// --- MLP block ---
 		copy(st.residual, st.x)
-		rmsNorm(st.x, l.preFFNorm, st.xn, m.normEps, true)
+		rmsNorm(st.x, l.preFFNorm, st.xn, m.normEps, m.normAddOne)
 		l.gateW.matvec(st.xn, st.gate)
 		l.upW.matvec(st.xn, st.up)
 		applyActivation(st.gate, m.act)
 		mulInPlace(st.gate, st.gate, st.up)
 		l.downW.matvec(st.gate, st.tmp)
-		rmsNorm(st.tmp, l.postFFNorm, st.tmp, m.normEps, true)
+		rmsNorm(st.tmp, l.postFFNorm, st.tmp, m.normEps, m.normAddOne)
 		copy(st.x, st.residual)
 		addInPlace(st.x, st.tmp)
 	}
-	rmsNorm(st.x, m.norm, st.x, m.normEps, true)
+	rmsNorm(st.x, m.norm, st.x, m.normEps, m.normAddOne)
 }
 
 func (m *gemmaModel) logits(st generationState, out []float32) error {

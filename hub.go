@@ -30,6 +30,7 @@ type loadConfig struct {
 	progress  func(file string, downloaded, total int64)
 	progressM sync.Mutex
 	client    *http.Client
+	ggufFile  string
 }
 
 func defaultLoadConfig() *loadConfig {
@@ -85,6 +86,16 @@ func WithLocalFilesOnly() LoadOption {
 // WithHTTPClient overrides the HTTP client used for downloads.
 func WithHTTPClient(client *http.Client) LoadOption {
 	return func(c *loadConfig) { c.client = client }
+}
+
+// WithGGUFFile selects a GGUF weights file inside the model repository or
+// local model directory (for example "model-q4_k_m.gguf"). When loading from
+// the Hub, the GGUF file and optional tokenizer/generation files are fetched;
+// the model configuration and tokenizer can be built from GGUF metadata. A
+// local ".gguf" file path can also be passed directly to LoadModel or
+// LoadTokenizer without this option.
+func WithGGUFFile(name string) LoadOption {
+	return func(c *loadConfig) { c.ggufFile = name }
 }
 
 // WithProgress registers a callback that receives download progress in bytes.

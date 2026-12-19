@@ -37,7 +37,8 @@ model, err = goformer.AutoModelForCausalLM.FromPretrained("Qwen/Qwen2.5-0.5B-Ins
 - **Pure Go, no CGO**: builds with a single `go build`; no Python, PyTorch, CUDA toolkit or C compiler required. CPU inference works everywhere; CUDA is loaded dynamically at runtime through the NVIDIA driver.
 - **Transformers-style API**: `AutoTokenizer.FromPretrained`, `AutoModelForCausalLM.FromPretrained`, `ApplyChatTemplate`, `Generate`, `Decode`.
 - **CPU or GPU, your choice**: `WithDevice("cpu" | "cuda" | "cuda:N" | "auto")`. The same model code runs on both backends; CPU is the default.
-- **Hugging Face Hub integration**: automatic download by model ID, caching, reuse, sharded (`model.safetensors.index.json`) and single-file `safetensors` support, and resumable downloads using HTTP Range.
+- **Hugging Face Hub integration**: automatic download by model ID, caching, reuse, sharded (`model.safetensors.index.json`) and single-file `safetensors` support, GGUF files via `WithGGUFFile` (or a direct local `.gguf` path), and resumable downloads using HTTP Range.
+- **Quantized weights and GGUF loading**: read GGUF v2/v3 files directly with memory-mapped weights. Supported quant formats: **Q4_0, Q4_1, Q5_0, Q5_1, Q8_0** (32-element blocks) and **Q4_K, Q5_K, Q6_K** (256-element super-blocks), plus F32/F16/BF16. This covers common **Q4_K_M, Q5_K_M, Q6_K and Q8_0** GGUF files from Qwen, Llama, Mistral, Gemma, Phi-3/3.5/Phi-4-mini/Phi-4 and their quantized derivatives. Quantized weights stay compressed in RAM and VRAM; CPU and CUDA linear/embedding kernels dequantize on the fly.
 - **Supported architectures**:
   - Qwen2 / Qwen2.5 (`Qwen2ForCausalLM`)
   - Llama 3.x / 3.2 (`LlamaForCausalLM`; `llama3`, `linear` and `yarn` RoPE scaling)
@@ -47,10 +48,10 @@ model, err = goformer.AutoModelForCausalLM.FromPretrained("Qwen/Qwen2.5-0.5B-Ins
   - Mistral / Ministral (`MistralForCausalLM`; sliding-window attention and GQA)
   - Phi-3 / Phi-3.5 / Phi-4-mini / Phi-4 (`Phi3ForCausalLM`; fused QKV and gate/up projections, sliding-window attention, partial rotary embeddings and LongRoPE short/long context switching with automatic KV-cache rebuild)
 - **Batched prefill**: prompt tokens are processed in chunks on both backends. The CPU chunked path reuses every weight row across tokens; the CUDA path uses tiled bf16 GEMM kernels (up to 16 tokens per chunk).
-- **Fast tokenizer**: `tokenizer.json` (BPE) support; byte-level (Qwen/Llama/Gemma/Phi-4/Phi-4-mini/Ministral), SentencePiece-style `Metaspace` with byte fallback and `Strip` decoding (Mistral/Phi-3/Phi-3.5), `Split` with `invert`/`Removed`, lookahead patterns through a pure-Go backtracking regex fallback, `Digits`, added/special tokens, BOS/EOS post-processors.
+- **Fast tokenizer**: `tokenizer.json` (BPE) support; byte-level (Qwen/Llama/Gemma/Phi-4/Phi-4-mini/Ministral), SentencePiece-style `Metaspace` with byte fallback and `Strip` decoding (Mistral/Phi-3/Phi-3.5), `Split` with `invert`/`Removed`, lookahead patterns through a pure-Go backtracking regex fallback, `Digits`, added/special tokens, BOS/EOS post-processors. For GGUF files without a sibling `tokenizer.json`, the tokenizer can be reconstructed from GGUF metadata (vocabulary, merges, token scores, token types, BOS/EOS, chat template) for GPT-2-style and SentencePiece-style BPE checkpoints.
 - **Jinja chat template engine**: dependency-free subset that matches the Qwen2.5, Qwen3, Llama 3.2, Gemma 2, Gemma 3, Mistral v0.3, Ministral, Phi-3, Phi-3.5, Phi-4 and Phi-4-mini templates, including `selectattr`/`rejectattr`, loop filters and `equalto` tests.
 - **Generation options**: `max_new_tokens`, `temperature`, `top_p`, `top_k`, `repetition_penalty`, `do_sample`, `seed`, token callbacks and streaming text output.
-- **Memory friendly**: CPU weights are `mmap`-ed from disk without copying; the KV cache grows on demand on both backends.
+- **Memory friendly**: CPU weights are `mmap`-ed from disk without copying; quantized GGUF weights are consumed directly in their compressed block format on CPU and CUDA; the KV cache grows on demand on both backends.
 - **Concurrency-safe**: multiple `Generate`/`Chat` calls can run concurrently on the same model, on CPU or GPU (each call gets its own KV cache and CUDA stream).
 
 ## Installation
@@ -59,7 +60,7 @@ model, err = goformer.AutoModelForCausalLM.FromPretrained("Qwen/Qwen2.5-0.5B-Ins
 go get github.com/coderianx/goformer
 ```
 
-Requires Go 1.25+ and a Hugging Face model that ships a `tokenizer.json`.
+Requires Go 1.25+ and a Hugging Face model that ships a `tokenizer.json` (or a GGUF file, whose tokenizer metadata covers most supported families).
 
 ## Quick Start
 
@@ -152,6 +153,29 @@ answer, err := model.Chat(tokenizer, messages,
 )
 ```
 
+### Quantized models with GGUF
+
+GGUF checkpoints can be used from the Hub with `WithGGUFFile`, or directly from a local `.gguf` file path (or a directory containing one `.gguf` file):
+
+```go
+const repo = "Qwen/Qwen2.5-0.5B-Instruct-GGUF"
+const file = "qwen2.5-0.5b-instruct-q4_k_m.gguf"
+
+tokenizer, err := goformer.AutoTokenizer.FromPretrained(repo, goformer.WithGGUFFile(file))
+// ... or AutoTokenizer.FromPretrained("/models/qwen2.5-0.5b-instruct-q4_k_m.gguf")
+model, err := goformer.AutoModelForCausalLM.FromPretrained(repo,
+	goformer.WithGGUFFile(file),
+	goformer.WithDevice("cuda"), // optional; CPU is the default
+)
+defer model.Close()
+
+answer, err := model.Chat(tokenizer, []goformer.Message{
+	{Role: "user", Content: "What is the capital of France?"},
+}, goformer.WithMaxNewTokens(64), goformer.WithDoSample(false))
+```
+
+The model configuration comes from GGUF metadata; tokenizer metadata reconstruction works for GPT-2-style tokenizers (Qwen2/2.5, Qwen3, Llama 3.x, Phi-4/Phi-4-mini) and SentencePiece-style BPE tokenizers (Mistral/Ministral, Phi-3/Phi-3.5). For Gemma GGUF files, place the original `tokenizer.json` next to the `.gguf` file (or load the tokenizer from the original repository) because Gemma's SentencePiece metadata uses a different whitespace representation. `GOFORMER_TEST_MODEL=/path/to/file.gguf go test -run TestIntegrationRealModel -v` runs the real-model integration test against a local GGUF file.
+
 ## Devices: CPU and CUDA GPU
 
 CPU inference is the default and works on every platform. To use an NVIDIA GPU, pass `WithDevice` to `LoadModel` / `AutoModelForCausalLM.FromPretrained`:
@@ -183,7 +207,8 @@ for _, d := range goformer.AvailableDevices() {
 
 - **No CGO, no CUDA toolkit at build time**: kernels are written in CUDA C (`cuda_kernels.cu`), compiled to PTX ahead of time and embedded in the Go binary. At runtime the NVIDIA driver library (`libcuda.so.1`) is loaded through `purego`; only the regular NVIDIA driver is required on the machine.
 - **Requirements**: Linux, an NVIDIA GPU with compute capability 8.0 or newer (Ampere, Ada, Hopper, Blackwell) and a current NVIDIA driver. Other platforms fall back to CPU under `WithDevice("auto")`, or return a clear error under `WithDevice("cuda")`.
-- **Weights**: copied to VRAM as bf16 at load time (F32/F16 checkpoints are converted during upload); activations are f32 and attention/KV cache are f32, so results stay very close to the CPU/PyTorch reference.
+- **Weights**: copied to VRAM as bf16 at load time (F32/F16 checkpoints are converted during upload); quantized GGUF weights are uploaded in their compressed block format. Activations are f32 and attention/KV cache are f32, so results stay very close to the CPU/PyTorch reference.
+- **Quantized kernels**: fused linear kernels dequantize Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K weights in registers on the fly for both decode (1 token) and batched prefill (up to 16 tokens); a separate kernel handles quantized embedding lookups. No expanded float weight copies are kept in VRAM.
 - **Batched prefill**: prompt tokens are processed in chunks of up to 16 using shared-memory tiled GEMM kernels; decode uses warp-per-row GEMV kernels.
 - **Memory checks**: the weight memory requirement is checked before uploading and reported clearly if the GPU has not enough free VRAM. Generation states (KV cache and scratch) are allocated per call and freed by `Generate`/`Chat` or when the model is closed.
 - **Multi-GPU**: choose a device with `WithDevice("cuda:N")`. A single model lives on one device.
@@ -208,8 +233,9 @@ Notes:
 - Gemma 3 4B+ checkpoints are multimodal, but Goformer loads only the language-model part; image input is not supported.
 - Phi-3.5 and Phi-4-mini use LongRoPE. Within the original context length (`original_max_position_embeddings`, 4096) the short factors are used; when generation crosses that length, Goformer rebuilds the KV cache once with the long-context factors (matching `Phi3ForCausalLM` in `transformers`).
 - Mistral and Phi-3/Phi-4 checkpoints set `sliding_window`; attention is windowed on every layer when configured (Mistral and Phi-3 default to enabling it, and an explicit `use_sliding_window: false` disables it).
-- Only `safetensors` weights (`F32`, `F16`, `BF16`) are supported. `.bin`, GGUF and quantized checkpoints are not supported.
-- Only "fast" tokenizers with a `tokenizer.json` are supported. Legacy slow tokenizers that only ship `tokenizer.model` / `vocab.json` are not supported.
+- **Weights**: `safetensors` (`F32`, `F16`, `BF16`) and **GGUF** (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`) are supported. Legacy `.bin`, GGUF formats outside this list (for example Q2_K, Q3_K, IQ*, TQ*, MXFP4) and AWQ/GPTQ/MLX quantized formats are not supported. Goformer loads existing GGUF files; it does not quantize or write GGUF files itself.
+- **GGUF configs**: model hyperparameters (`block_count`, `embedding_length`, context length, GQA heads, RoPE settings, LongRoPE factor tensors, Norm epsilon, softcaps, sliding window, tied output detection) are read from GGUF metadata. Llama/Mistral Q/K permutation, Phi-3 fused `attn_qkv`/`ffn_up` weights and Gemma's pre-added norm weights are handled when mapping GGUF tensors to the model.
+- **Tokenizers**: "fast" tokenizers with a `tokenizer.json` are supported. GGUF metadata tokenizer reconstruction covers GPT-2-style tokenizers (Qwen2/2.5, Qwen3, Llama 3.x, Phi-4/Phi-4-mini) and SentencePiece-style BPE (Mistral/Ministral, Phi-3/Phi-3.5); Gemma GGUF files need the original `tokenizer.json` alongside the `.gguf`. Legacy slow tokenizers that only ship `tokenizer.model` / `vocab.json` are not supported.
 - Fine-tunes that use the same architecture (for example Qwen2.5-Coder/Math, Llama/Gemma derivatives) work without any extra code as long as their configs are compatible.
 
 ## Verified Models and Performance
@@ -230,6 +256,24 @@ The following models were verified against Python `transformers` (PyTorch, float
 
 In addition, the tokenizer was compared against 9 real tokenizers through Python `tokenizers` (Mistral 7B v0.3, Ministral 8B, Phi-3-mini, Phi-3.5-mini, Phi-4, Phi-4-mini, Qwen2.5, Llama 3.2 and Gemma 3) on 175 mixed English/Turkish/Unicode/whitespace strings: zero encode/decode differences, including streaming decode. Their chat templates were compared against `transformers` rendering and tokenization. Synthetic Mistral and Phi-3 models (fused weights, partial rotary, sliding window and the LongRoPE short/long switch) match PyTorch float32 logits to ~2e-7 on CPU and CUDA. Synthetic tests also verify that GPU logits match CPU logits within ~1e-6 for all seven architecture families.
 
+### Quantized GGUF verification
+
+Real quantized GGUF checkpoints were loaded on CPU and CUDA and compared against PyTorch `transformers` (loading the same GGUF file) where marked, and CPU vs CUDA parity was checked for every file:
+
+| GGUF file | Quant types present | Agreement | Greedy tokens |
+|---|---|---|---|
+| `Qwen/Qwen2.5-0.5B-Instruct-GGUF` `q4_k_m` | Q4_K, Q6_K, Q5_0, Q8_0 | CPU vs PyTorch ~6.6e-5, CUDA ~3.7e-5 | exact vs PyTorch (8 tokens) |
+| `Qwen/Qwen2.5-0.5B-Instruct-GGUF` `q5_k_m` / `q8_0` | Q5_K, Q6_K, Q5_1, Q8_0 | CPU vs CUDA ~4e-5 | identical CPU/CUDA |
+| `unsloth/Qwen3-0.6B-GGUF` `q8_0` | Q8_0 | CPU vs CUDA ~4.7e-5 | identical CPU/CUDA |
+| `bartowski/Llama-3.2-1B-Instruct-GGUF` `q4_k_m` | Q4_K, Q6_K | CPU vs PyTorch ~4.2e-5; CPU vs CUDA ~3.9e-5 | exact vs PyTorch |
+| `bartowski/gemma-2-2b-it-GGUF` `q4_k_m` | Q4_K, Q6_K | CPU vs PyTorch ~4.3e-5; CPU vs CUDA ~3.3e-5 | exact vs PyTorch |
+| `bartowski/Phi-3.5-mini-instruct-GGUF` `q4_k_m` | Q4_K, Q5_K, Q6_K | CPU vs PyTorch ~1.3e-4; CPU vs CUDA ~1.3e-4 | exact vs PyTorch |
+| `unsloth/gemma-3-1b-it-GGUF` `q4_k_m` | Q4_K, Q5_0, Q6_K, Q8_0 | CPU vs CUDA ~7.4e-5 | identical CPU/CUDA |
+| `unsloth/Phi-4-mini-instruct-GGUF` `q4_k_m` | Q4_K, Q5_K, Q6_K | CPU vs CUDA ~6.5e-5 | identical CPU/CUDA |
+| `bartowski/Mistral-7B-Instruct-v0.3-GGUF` `q4_k_m` | Q4_K, Q6_K | CPU vs CUDA ~3.1e-5 | identical CPU/CUDA |
+
+GGUF tokenizers reconstructed from metadata were checked against the original `tokenizer.json` tokenizers for Qwen2.5, Qwen3, Llama 3.2, Phi-4-mini, Mistral 7B v0.3 and Phi-3.5-mini on mixed text (zero encode/decode mismatches); Phi-3.5 and Phi-4-mini chat-template tokenization also matched exactly. Chat templates embedded in each GGUF are used as-is (for example Mistral 7B v0.3's GGUF carries a different, shorter template than the current Hub tokenizer_config).
+
 Measured on this development machine (Intel i7-13650HX, 20 threads; NVIDIA RTX 4060 Laptop GPU 8 GB, compute capability 8.9):
 
 | Model | CPU decode | CUDA decode | CUDA prefill (569–590 tokens) |
@@ -241,10 +285,19 @@ Measured on this development machine (Intel i7-13650HX, 20 threads; NVIDIA RTX 4
 | `Gemma-2-2B-it` | — | ~30 tok/s | ~3.4 s |
 | `Gemma-3-4B-it` | — | ~25 tok/s (short context, 8 GB GPU) | — |
 | `Phi-4-mini-instruct` | ~3.2 tok/s | ~13 tok/s | — |
+| `Qwen2.5-0.5B-Instruct` (GGUF Q4_K_M) | ~16 tok/s | ~116 tok/s | — |
+| `Qwen2.5-0.5B-Instruct` (GGUF Q8_0) | ~20 tok/s | ~104 tok/s | — |
+| `Qwen3-0.6B` (GGUF Q8_0) | — | ~73 tok/s | — |
+| `Llama-3.2-1B-Instruct` (GGUF Q4_K_M) | — | ~49 tok/s | — |
+| `Gemma-2-2B-it` (GGUF Q4_K_M) | — | ~19 tok/s | — |
+| `Gemma-3-1B-it` (GGUF Q4_K_M) | — | ~41 tok/s | — |
+| `Phi-3.5-mini-instruct` (GGUF Q4_K_M) | — | ~19 tok/s | — |
+| `Phi-4-mini-instruct` (GGUF Q4_K_M) | — | ~20 tok/s | — |
+| `Mistral-7B-Instruct-v0.3` (GGUF Q4_K_M) | ~0.8 tok/s | ~10.5 tok/s | — |
 
-Decode figures are measured after prefill on a short prompt. Numbers depend heavily on CPU, GPU and memory bandwidth.
+Decode figures are measured from short-prompt greedy generation after a warmup call (the timed call includes the short prompt prefill, so steady-state decode rates are slightly higher). Numbers depend heavily on CPU, GPU and memory bandwidth. On CPU, quantized matvec works directly on compressed blocks with scalar Go loops and is slower per token than the AVX2 bf16 path for small models, but its much smaller memory footprint enables larger models and lower RAM use.
 
-**VRAM note:** `gemma-3-4b-it` and `Phi-4-mini-instruct` weights take roughly 7.7 GB in bf16. They load and run on an 8 GB RTX 4060 for short prompts, but there is little room left for the KV cache; use a 12 GB+ GPU (or the CPU) for longer contexts with 4B models. Quantized weights are not supported yet.
+**VRAM note:** `gemma-3-4b-it` and `Phi-4-mini-instruct` bf16 weights take roughly 7.7 GB. Quantized GGUF checkpoints are much smaller: `Mistral-7B-Instruct-v0.3` Q4_K_M (~4.1 GB), `Phi-3.5-mini-instruct` Q4_K_M (~2.4 GB), `Phi-4-mini-instruct` Q4_K_M (~2.4 GB) and `Gemma-2-2B-it` Q4_K_M (~1.7 GB) all load and run on an 8 GB RTX 4060 Laptop GPU; `Gemma-3-1B-it` Q4_K_M (~0.8 GB) leaves ample room for context. For bf16 4B models and long contexts, prefer a 12 GB+ GPU.
 
 ## Generation Options
 
@@ -271,6 +324,7 @@ Decode figures are measured after prefill on a short prompt. Numbers depend heav
 | Option | Description |
 |---|---|
 | `WithDevice(device)` | Compute device for `LoadModel`: `"cpu"` (default), `"cuda"`, `"cuda:N"` or `"auto"`. |
+| `WithGGUFFile(name)` | Load a GGUF weights file from a Hub repository or local model directory (for example `"model-q4_k_m.gguf"`). `WithGGUFFile` can be passed to both `AutoTokenizer.FromPretrained` and `AutoModelForCausalLM.FromPretrained`. A local `.gguf` file path or a directory containing a single `.gguf` file works without this option. |
 | `WithCacheDir(dir)` | Cache directory for downloaded files. Default: `$GOFORMER_CACHE`, or `<user cache dir>/goformer`. |
 | `WithRevision(rev)` | Hub revision (branch, tag or commit). Default `main`. |
 | `WithToken(token)` | Access token for gated/private repositories. Default: `$HF_TOKEN` or `$HUGGING_FACE_HUB_TOKEN`. |
@@ -279,13 +333,14 @@ Decode figures are measured after prefill on a short prompt. Numbers depend heav
 | `WithProgress(fn)` | Download progress via a `func(file string, downloaded, total int64)` callback. |
 | `WithHTTPClient(c)` | Custom `*http.Client`. |
 
-A local model directory can also be passed directly:
+A local model directory or GGUF file can also be passed directly:
 
 ```go
 model, err := goformer.AutoModelForCausalLM.FromPretrained("./models/qwen2.5-0.5b", goformer.WithDevice("auto"))
+model, err = goformer.AutoModelForCausalLM.FromPretrained("./models/qwen2.5-0.5b-instruct-q4_k_m.gguf")
 ```
 
-The directory must contain `config.json`, `tokenizer.json` and `model.safetensors` (or `model.safetensors.index.json` plus its shards).
+A local `safetensors` directory must contain `config.json`, `tokenizer.json` and `model.safetensors` (or `model.safetensors.index.json` plus its shards). A local `.gguf` file contains model weights and configuration metadata; its tokenizer can come from GGUF metadata, or from a sibling `tokenizer.json` when needed (for example Gemma).
 
 ## API Summary
 
@@ -327,8 +382,10 @@ defer model.Close()
 ## Runtime and Architecture Notes
 
 - Every model has a shared front end (config parsing, weight validation, architecture registry) and a device backend selected at load time. CPU and CUDA backends implement the same internal `causalModel` interface, so generation, sampling, chat templates and the public API are device-independent.
-- **CPU backend**: `mmap`-ed weights in bf16/f16/f32; AVX2+FMA bf16 dot products on amd64; tiled batched prefill that reuses weight rows across up to 8 tokens; pure Go fallback on other platforms.
-- **CUDA backend**: weights uploaded to VRAM as bf16; f32 activations and KV cache; dynamically loaded driver API via `purego`; custom PTX kernels for GEMV, tiled shared-memory GEMM, RMSNorm, RoPE, GQA causal attention with sliding window/online softmax, SiLU/GELU and elementwise ops.
+- **CPU backend**: `mmap`-ed weights in bf16/f16/f32 or quantized GGUF blocks; AVX2+FMA bf16 dot products on amd64; direct blockwise quantized dot products (no full-row dequantization in the decode path) and tiled batched prefill that reuses weight rows across up to 8 tokens; pure Go fallback on other platforms.
+- **CUDA backend**: non-quantized weights uploaded to VRAM as bf16; quantized GGUF weights uploaded in compressed block form and dequantized on the fly by fused linear/embedding kernels; f32 activations and KV cache; dynamically loaded driver API via `purego`; custom PTX kernels for GEMV, tiled shared-memory GEMM, quantized GEMV/GEMM, RMSNorm, RoPE, GQA causal attention with sliding window/online softmax, SiLU/GELU and elementwise ops.
+- **GGUF loader**: `gguf.go` parses GGUF v2/v3 headers, metadata and tensor infos with `mmap`-backed tensor views; `quant.go` implements the GGML block layouts and dequantization; `gguf_model.go` derives `modelConfig`, canonicalizes tensor names (including Llama/Mistral QK un-permutation, Phi-3 fused projections and Gemma norm offsets), and maps GGUF metadata tokenizers/chat templates in `gguf_tokenizer.go`.
+- Quantized GGUF weights stay compressed in RAM and VRAM; only small per-row/per-block dequantized values are produced on the fly during computation. F32/F16/BF16 safetensors and GGUF tensors can be mixed in the same model (for example F32 norms alongside Q4_K weights).
 - **Dense families share one implementation**: Phi-3/Phi-3.5/Phi-4-mini/Phi-4 fuse `qkv_proj` and `gate_up_proj`; the loader exposes zero-copy row views as separate Q/K/V and gate/up tensors, so the same forward path serves all dense models.
 - **LongRoPE**: models with `longrope` rope scaling keep short and long inverse-frequency tables. Prompt prefill and generation select the table from the sequence length; `Generate` rebuilds the KV cache once when the sequence grows past `original_max_position_embeddings`.
 - Prompt tokens are pre-filled in chunks (CPU: 8 tokens, CUDA: 16 tokens); generated tokens are decoded one at a time with the KV cache.
@@ -337,7 +394,7 @@ defer model.Close()
 ## Limitations
 
 - **CUDA backend**: Linux only in this release, NVIDIA GPUs with compute capability 8.0+ (Ampere or newer), and an installed NVIDIA driver. No CUDA toolkit or cuBLAS is needed. macOS/Metal, Windows CUDA, AMD ROCm and Vulkan are not supported yet.
-- **No quantized weights**: only F32/F16/BF16 safetensors. This limits how large a model fits in VRAM (see the Gemma 3 4B note above).
+- **Quantization formats**: GGUF `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K` (plus F32/F16/BF16) are supported. `Q2_K`, `Q3_K`, IQ*, TQ*, MXFP4, AWQ/GPTQ/MLX and in-place quantization/export are not implemented. CPU quantized decode is scalar Go and slower per token than the AVX2 bf16 path on small models; it mainly trades throughput for a much smaller memory footprint.
 - **CPU inference** is available everywhere but slower than GPU; single-token decode is bound by memory bandwidth.
 - **Batch size 1 per call**: for multiple concurrent requests, run multiple `Generate` calls in parallel (on CUDA each call uses its own stream; the GPU schedules them).
 - No tool calling, image/audio input or multimodal inference (Gemma 3 runs its text part only).
@@ -352,7 +409,7 @@ go test ./...
 go test -race ./...
 ```
 
-The repository tests require no network access: they cover synthetic tokenizers (Metaspace/byte-fallback/Strip, Split invert+Removed, lookahead patterns, streaming parity), end-to-end generation with tiny synthetic models on CPU and (when a CUDA GPU is present) CUDA, safetensors parsing, configuration, RoPE/LongRoPE math and boundary switching, sampling, the chat template engine, concurrency, batched prefill parity and the download logic (against a local test server). CUDA tests skip automatically on machines without an NVIDIA GPU.
+The repository tests require no network access: they cover synthetic tokenizers (Metaspace/byte-fallback/Strip, Split invert+Removed, lookahead patterns, streaming parity), GGUF metadata tokenizers (GPT-2 and SentencePiece score-based BPE), GGUF v2/v3 parsing/config/canonicalization, GGML quantization dequantization against reference golden blocks, end-to-end generation with tiny synthetic safetensors and quantized GGUF models (including mixed Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K weights) on CPU and (when a CUDA GPU is present) CUDA, safetensors parsing, configuration, RoPE/LongRoPE math and boundary switching, sampling, the chat template engine, concurrency, batched prefill parity and the download logic (against a local test server). CUDA tests skip automatically on machines without an NVIDIA GPU.
 
 Smoke test with a real model (CPU by default, or set `GOFORMER_TEST_DEVICE`):
 

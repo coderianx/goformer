@@ -86,18 +86,27 @@ func (t *tensor) matvecRows(x, y []float32, start, end int) {
 	switch t.dtype {
 	case dtypeF32:
 		for r := start; r < end; r++ {
-			off := r * cols
+			off := t.rowIndex(r) * cols
 			y[r] = dotF32(t.f32[off:off+cols], x)
 		}
 	case dtypeBF16:
 		for r := start; r < end; r++ {
-			off := r * cols
+			off := t.rowIndex(r) * cols
 			y[r] = dotBF16(t.u16[off:off+cols], x)
 		}
 	case dtypeF16:
 		for r := start; r < end; r++ {
-			off := r * cols
+			off := t.rowIndex(r) * cols
 			y[r] = dotF16(t.u16[off:off+cols], x)
+		}
+	default:
+		if t.dtype.quantized() {
+			rowBytes := t.dtype.rowBytes(cols)
+			for r := start; r < end; r++ {
+				srcRow := t.rowIndex(r)
+				row := t.raw[srcRow*rowBytes : (srcRow+1)*rowBytes]
+				y[r] = dotQuantRow(t.dtype, row, x)
+			}
 		}
 	}
 }
@@ -256,9 +265,10 @@ func (t *tensor) copyRowTo(r int, dst []float32, scale float32) {
 		panic("goformer: copyRowTo destination too short")
 	}
 	dst = dst[:cols]
+	srcRow := t.rowIndex(r)
 	switch t.dtype {
 	case dtypeF32:
-		src := t.f32[r*cols : (r+1)*cols]
+		src := t.f32[srcRow*cols : (srcRow+1)*cols]
 		if scale == 1 {
 			copy(dst, src)
 		} else {
@@ -267,14 +277,27 @@ func (t *tensor) copyRowTo(r int, dst []float32, scale float32) {
 			}
 		}
 	case dtypeBF16:
-		src := t.u16[r*cols : (r+1)*cols]
+		src := t.u16[srcRow*cols : (srcRow+1)*cols]
 		for i, v := range src {
 			dst[i] = bf16ToFloat32(v) * scale
 		}
 	case dtypeF16:
-		src := t.u16[r*cols : (r+1)*cols]
+		src := t.u16[srcRow*cols : (srcRow+1)*cols]
 		for i, v := range src {
 			dst[i] = float16Table[v] * scale
+		}
+	default:
+		if t.dtype.quantized() {
+			rowBytes := t.dtype.rowBytes(cols)
+			row := t.raw[srcRow*rowBytes : (srcRow+1)*rowBytes]
+			if err := dequantizeRow(t.dtype, row, dst); err != nil {
+				panic(err)
+			}
+			if scale != 1 {
+				for i := range dst {
+					dst[i] *= scale
+				}
+			}
 		}
 	}
 }

@@ -37,6 +37,7 @@ type ropeScaling struct {
 	OriginalExplicit    bool
 	ShortFactor         []float64
 	LongFactor          []float64
+	FreqFactors         []float64 // GGUF rope_freqs.weight frequency scale divisors
 	LowFreqFactor       float64
 	HighFreqFactor      float64
 	BetaFast            float64
@@ -186,6 +187,7 @@ type modelConfig struct {
 	AttnLogitSoftcap     float64
 	FinalLogitSoftcap    float64
 	QueryPreAttnScalar   float64
+	NormStoredWithOne    bool // GGUF Gemma norms already have +1 baked into the weight
 	EosTokenIDs          []int
 	BosTokenIDs          []int
 	PadTokenIDs          []int
@@ -425,6 +427,18 @@ func computeRopeInvFreq(theta float64, dim int, scaling *ropeScaling, maxPos int
 	}
 	const twoPi = 2 * math.Pi
 	switch scaling.Type {
+	case "gguf_freqs":
+		if len(scaling.FreqFactors) != half {
+			return nil, 0, fmt.Errorf("GGUF rope frequency factors have %d entries, want %d", len(scaling.FreqFactors), half)
+		}
+		for i := range inv {
+			f := scaling.FreqFactors[i]
+			if f <= 0 {
+				return nil, 0, fmt.Errorf("GGUF rope frequency factor %d must be positive, got %v", i, f)
+			}
+			inv[i] = float64(float32(float64(float32(inv[i])) / float64(float32(f))))
+		}
+		return inv, 1.0, nil
 	case "linear":
 		if scaling.Factor <= 0 {
 			return nil, 0, fmt.Errorf("linear rope_scaling factor must be positive")

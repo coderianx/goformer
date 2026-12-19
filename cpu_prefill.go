@@ -42,13 +42,33 @@ func (st *runState) ensurePrefill(hidden, inter, qDim, kvDim int) *cpuPrefillBuf
 // all C tokens, which is the main win of batched prefill over token-by-token
 // decoding on the CPU.
 func matmulCPU(w *tensor, x, bias, y []float32, rows, cols, C int) {
+	quant := w.dtype.quantized()
 	parallelFor(rows, func(start, end int) {
+		var rowF32 []float32
+		rowBytes := 0
+		if quant {
+			rowF32 = getQuantScratch(cols)
+			defer putQuantScratch(rowF32)
+			rowBytes = w.dtype.rowBytes(cols)
+		}
 		for r := start; r < end; r++ {
-			off := r * cols
 			br := float32(0)
 			if bias != nil {
 				br = bias[r]
 			}
+			srcRow := w.rowIndex(r)
+			if quant {
+				row := w.raw[srcRow*rowBytes : (srcRow+1)*rowBytes]
+				if err := dequantizeRow(w.dtype, row, rowF32); err != nil {
+					panic(err)
+				}
+				for c := 0; c < C; c++ {
+					xc := x[c*cols : (c+1)*cols]
+					y[c*rows+r] = dotF32(rowF32, xc) + br
+				}
+				continue
+			}
+			off := srcRow * cols
 			for c := 0; c < C; c++ {
 				xc := x[c*cols : (c+1)*cols]
 				var s float32

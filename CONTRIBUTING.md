@@ -34,7 +34,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the architecture and the 
 - The public API consists only of the exported types and functions in the root package; internal helpers start with a lowercase letter.
 - Platform-specific code (mmap, AVX2) is isolated behind build tags, and a pure Go fallback always exists.
 - The CUDA backend loads `libcuda.so.1` at runtime through `purego`; no CGO is used anywhere. PTX is embedded from `cuda_kernels.ptx`.
-- New model families implement the `causalModel` interface and register themselves in `init()` via `registerArchitecture`. Dense variants with sliding window, partial rotary and LongRoPE are served by `model_dense.go` and `cuda_model_dense.go`.
+- New model families implement the `causalModel` interface and register themselves in `init()` via `registerArchitecture`. Dense variants with sliding window, partial rotary and LongRoPE are served by `model_dense.go` and `cuda_model_dense.go`. GGUF config/canonical weight mapping and metadata tokenizers live in `gguf_model.go` and `gguf_tokenizer.go`; quantized block formats and CPU/CUDA kernels live in `quant.go`, `cuda_ops.go` and `cuda_kernels.cu`.
 
 ## Adding a New Model Family
 
@@ -46,6 +46,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the architecture and the 
 6. Add the family to the synthetic model builder in `testutil_test.go`; `TestCUDASyntheticModels` automatically compares CPU and CUDA logits when a GPU is available.
 7. Compare real model outputs against Python `transformers` (PyTorch) references on CPU and CUDA: logits and greedy tokens must match.
 8. If tokenizer or chat template support is needed, extend `bpe.go` / `jinja_*.go` and run differential tests against Python `tokenizers` / `transformers`. Check encode with/without special tokens, decode with/without `skip_special_tokens`, and streaming decode parity (`textStreamDecoder` vs `Decode`). Models that change RoPE parameters at runtime (e.g. LongRoPE) must also handle KV-cache rebuilds in `generate.go`.
+9. For GGUF/quantization support: add metadata→config mapping and tensor canonicalization (including architecture-specific permutations/offsets such as Llama Q/K or Gemma norms), tokenizer metadata reconstruction when applicable, quant block layouts/dequant tests against llama.cpp reference formulas, and CPU/CUDA parity tests on synthetic or real quantized GGUF files. Never claim a quant format without testing all kernel paths (decode, prefill, embeddings, tied lm_head) on CPU and CUDA.
 
 ## CUDA Kernel Changes
 
@@ -67,6 +68,7 @@ CUDA_PATH=/path/to/cuda ./scripts/gen-cuda-ptx.sh
 
 - Code must be formatted with `gofmt` (`gofmt -l .` must be empty).
 - `go vet ./...` and `go test ./...` must pass; run `go test -race ./...` as well for concurrency-related changes.
+- If you change `cuda_kernels.cu`, regenerate `cuda_kernels.ptx` with `scripts/gen-cuda-ptx.sh` and commit both; check that quantized kernels do not spill accumulators to `.local` memory in the generated PTX.
 - New behaviour needs tests; error messages should tell the user what is wrong and, when possible, how to fix it.
 - Avoid breaking changes to the public API; if one is unavoidable, call it out clearly in the PR description.
 - Update the README and related documentation (supported models, options, devices).

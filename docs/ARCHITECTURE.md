@@ -43,6 +43,10 @@ This document describes the internal structure of Goformer, the file layout, and
 | `generate.go` | `Generate`, generation options, sampling (temperature/top-k/top-p/repetition penalty) |
 | `chat.go` | `Chat`, `ChatOption`, streaming and incremental decoding |
 | `config.go` | `config.json` parsing, family detection, normalized `modelConfig`, standard RoPE scaling and LongRoPE frequencies |
+| `quant.go` | GGML quantized block formats (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K): dequantization, direct CPU blockwise dot products, row scratch pool |
+| `gguf.go` | GGUF v2/v3 parser, metadata value decoding, `mmap`-backed tensor infos/views, tensor byte-size validation |
+| `gguf_model.go` | GGUF metadata → `modelConfig` (all families, Mistral name detection, RoPE/LongRoPE/rope_freqs, token IDs), canonical tensor-name mapping, Llama Q/K un-permutation, GGUF-backed `weightStore` |
+| `gguf_tokenizer.go` | Tokenizer reconstruction from GGUF metadata: GPT-2-style BPE (tokens/merges/pre-tokenizer presets) and SentencePiece-style score-BPE (Mistral, Phi-3/3.5), chat templates |
 | `architectures.go` | Model family registry (`registerArchitecture`, `architectureBuilderFor`) |
 | `model_dense.go` | Dense transformer for Qwen2/Qwen2.5, Llama 3.x/3.2, Qwen3, Mistral/Ministral and Phi-3/Phi-3.5/Phi-4-mini/Phi-4: `causalModel` methods, CPU decode, CPU batched prefill, `runState`, KV cache; fused Phi-3 row slicing, sliding window, partial rotary and LongRoPE table selection |
 | `model_gemma.go` | Gemma 2 and Gemma 3 core (4 norms, QK-norm, softcaps, sliding window, local/global RoPE), CPU decode and prefill |
@@ -65,11 +69,11 @@ This document describes the internal structure of Goformer, the file layout, and
 | `cuda_select.go` | Converts a loaded CPU model into its CUDA counterpart |
 | `cuda_driver.go` | CUDA driver function table, device enumeration, context, module loading, kernel launch argument packing, memory pools |
 | `cuda_driver_linux.go` / `cuda_driver_other.go` | Runtime `libcuda.so.1` loading via `purego` (Linux) / unsupported-platform stub |
-| `cuda_ops.go` | Device tensors, `cudaRunState`, KV cache growth, kernel launch wrappers |
-| `cuda_model_dense.go` | CUDA implementation of the dense families including Mistral/Ministral and Phi-3/Phi-3.5/Phi-4-mini/Phi-4 (decode + batched prefill + logits + LongRoPE selection) |
-| `cuda_model_gemma.go` | CUDA implementation of Gemma 2/3 |
+| `cuda_ops.go` | Device tensors, `cudaRunState`, KV cache growth, kernel launch wrappers, quantized/bf16 weight upload, quantized linear and embedding dispatch |
+| `cuda_model_dense.go` | CUDA implementation of the dense families including Mistral/Ministral and Phi-3/Phi-3.5/Phi-4-mini/Phi-4 (decode + batched prefill + logits + LongRoPE selection, quantized weights) |
+| `cuda_model_gemma.go` | CUDA implementation of Gemma 2/3 (quantized weights, GGUF norm offset behavior) |
 | `cuda_ptx.go` | Embeds `cuda_kernels.ptx` into the binary |
-| `cuda_kernels.cu` | CUDA C kernel source |
+| `cuda_kernels.cu` | CUDA C kernel source (bf16 GEMV/GEMM, quantized fused linear kernels, quantized embedding lookup, norms/RoPE/attention/elementwise) |
 | `cuda_kernels.ptx` | Generated PTX (committed; regenerate with `scripts/gen-cuda-ptx.sh`) |
 | `version.go` | Package documentation and version constant |
 
@@ -82,19 +86,28 @@ Test files live in the same package (`*_test.go`). The synthetic model/tokenizer
 ```
 LoadModel(modelID, opts...)
   ├─ parseDeviceSpec          (cpu / cuda / cuda:N / auto)
-  ├─ resolveModelDir          (local directory or cache path)
-  ├─ ensureFiles              (config.json, generation_config.json, index, shards)
-  ├─ parseModelConfig         (family detection + normalized modelConfig)
-  ├─ loadGenDefaults          (generation defaults and EOS list)
-  ├─ openWeightStore          (mmap safetensors files, build tensor map)
+  ├─ resolve source           (local .gguf file / local dir / Hub cache dir;
+  │                            WithGGUFFile selects a GGUF file in the repo/dir)
+  ├─ safetensors source:
+  │    ├─ ensureFiles         (config.json, generation_config.json, index, shards)
+  │    ├─ parseModelConfig    (family detection + normalized modelConfig)
+  │    ├─ loadGenDefaults     (generation defaults and EOS list)
+  │    └─ openWeightStore     (mmap safetensors files, build tensor map)
+  ├─ GGUF source:
+  │    ├─ openGGUF            (mmap, parse GGUF v2/v3 metadata + tensor infos,
+  │    │                       validate per-tensor dtype/offsets/alignment)
+  │    ├─ modelConfigFromGGUF (hyperparameters, RoPE/LongRoPE, token IDs)
+  │    ├─ weightStoreFromGGUF (canonical tensor names, Llama Q/K un-permutation,
+  │    │                       Phi-3 fused mapping, Gemma norm offset, ignore aux)
+  │    └─ loadGenDefaults     (optional generation_config.json in same dir)
   ├─ architectureBuilderFor   (builder registered for the family)
   │    └─ newDenseModel / newGemmaModel   (validates and prepares host weights)
   └─ if device is cuda / auto:
        uploadModelToCUDA
          ├─ newCUDAContext      (driver init, primary context, embedded PTX module)
-         ├─ memInfo check       (weight byte estimate vs free VRAM)
+         ├─ memInfo check       (compressed quant / bf16 byte estimate vs free VRAM)
          └─ newCUDADenseModel / newCUDAGemmaModel
-              └─ uploads weights: bf16 matrices, f32 vectors
+              └─ uploads weights: bf16 matrices or raw quantized blocks, f32 vectors
 ```
 
 With `WithDevice("auto")`, CUDA is attempted first; if the driver/GPU is unavailable, the compute capability is too old or the weights do not fit in free VRAM, the already-built CPU model is kept.
@@ -147,6 +160,19 @@ The CPU implementation stores scratch buffers in `runState` (plus lazily allocat
 - **LongRoPE**: `rope_scaling.type == "longrope"` supplies `short_factor` and `long_factor` lists of length `ropeDim/2`. `newDenseModel` precomputes both inverse-frequency tables and the attention scale (`sqrt(1 + ln(max_pos/original_max_pos)/ln(original_max_pos))`, unless an explicit `attention_factor` is configured). `ropeForSeqLen(seqLen)` picks the long table when `seqLen > original_max_position_embeddings`; `forwardTokens` applies that choice to the whole chunk, and `forwardToken` selects per position. `Generate` detects `ropeSwitchAt()` and rebuilds the KV cache once at the boundary, matching `Phi3ForCausalLM.prepare_inputs_for_generation`.
 - **Config defaults**: `original_max_position_embeddings` may appear at the top level or inside `rope_scaling`; `rms_norm_eps` defaults to `1e-5` for Phi-3; `head_dim` may be absent (derived as `hidden_size / num_attention_heads`) or explicit (e.g. Ministral).
 
+### GGUF reading and quantized execution
+
+- **Parser (`gguf.go`)**: reads GGUF v2/v3 headers, typed metadata KVs (scalars, strings, arrays), tensor infos (reversed dimensions to row-major shapes, ggml dtype, offset) and aligns the data section using `general.alignment` (default 32). Tensor payloads are zero-copy slices into the `mmap`; non-quantized tensors get `f32`/`u16` views, quantized tensors stay as raw block bytes.
+- **Quant formats (`quant.go`)**: legacy 32-element blocks (`Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`) and 256-element K-quant super-blocks (`Q4_K`, `Q5_K`, `Q6_K`). Each block format has a reference dequantizer (used for prefill row caching, embeddings) and a fused blockwise dot product (used by CPU decode without materializing the row in memory). Matrix columns must be multiples of the block size; `checkMatrix` validates this when weights are loaded.
+- **Config and weights (`gguf_model.go`)**: derives `modelConfig` from `{arch}.*` keys, supports GGUF `longrope` via `rope_factors_short.weight`/`rope_factors_long.weight` tensors (Phi-3.5/Phi-4-mini), legacy `rope_freqs.weight` factor tensors (Llama 3.x), linear/yarn/llama3 metadata scaling, Mistral name detection under `llama` architecture, and token IDs/EOS turn tokens. Canonicalization maps `token_embd`/`output`/`output_norm`/`blk.N.*` and handling:
+  - Llama/Mistral GGUF Q/K rows store llama.cpp's permuted RoPE layout; `llamaReverseRowPermutation` adds a `rowOrder` to the tensor (row-only permutation, quant block layout unchanged). CPU matvec/matmul and CUDA upload apply the permutation.
+  - Phi-3 GGUF `attn_qkv` and fused `ffn_up` map to `qkv_proj`/`gate_up_proj`; separate projections are also accepted.
+  - Gemma 2/3 GGUF norms store `1 + weight` already (like transformers' `Gemma2TensorProcessor`); `NormStoredWithOne` disables the extra `+1` in `gemmaModel`/`cudaGemmaModel`.
+  - Gemma layer norms map `attn_norm`, `post_attention_norm`, `ffn_norm` and `post_ffw_norm` to HF names.
+- **CPU**: quantized `matvec` uses `dotQuantRow` directly on block bytes; prefill `matmulCPU` dequantizes each weight row once into a scratch row (from `quantScratchPool`) and reuses it for all tokens in the chunk; embedding lookups dequantize only the selected row.
+- **CUDA**: `uploadCUDAMatrix` stores quantized rows compressed in VRAM and passes the dtype in `cudaMatrix`; `cudaRunState.linear` dispatches to `k_linear_q4_0/.../k_linear_q6_k` kernels which dequantize weights in registers and support C=1 decode and C<=16 prefill. `k_embed_quant` dequantizes embedding rows on the fly. Accumulators are explicitly unrolled into registers (no local-memory spilling).
+- **Tokenizer (`gguf_tokenizer.go`)**: for GPT-2-style GGUF tokenizers, vocab/merges/token types come from metadata with architecture/pre presets (`qwen2`, `llama-bpe`, `gpt-4o`/`phi4` variants) and `templatePostProcessor` for BOS/EOS. For SentencePiece-style `tokenizer.ggml.model=llama`, token scores define merge priority (`bpeModel.scoreMode`); normalizer/Metaspace/decoder/Strip and Phi-3 rstrip added-token rules are reconstructed from the architecture/name. Gemma SentencePiece metadata is rejected with guidance to provide `tokenizer.json` (its UTF-8 whitespace tokens differ from the exported tokenizer.json vocabulary).
+
 ## CUDA Backend Internals
 
 - **Driver loading**: `cuda_driver_linux.go` opens `libcuda.so.1` with `purego.Dlopen`, resolves driver symbols with `Dlsym` and registers them into the `cudaLib` function table. No CGO, no link-time CUDA dependency.
@@ -177,7 +203,7 @@ The CPU implementation stores scratch buffers in `runState` (plus lazily allocat
 3. **Registration**: call `registerArchitecture("family", buildFn)` in `init()` in the same file.
 4. **Weight loading**: use `pickTensor` / `mustWeight` and `mustMatrix` / `mustVector` against the `weightStore`; return descriptive errors for missing weights or mismatched shapes.
 5. **CUDA support**: implement `toCUDA`-style constructors (`newCUDA<Family>Model`) and handle the type in `uploadModelToCUDA` (`cuda_select.go`). Add any new kernels to `cuda_kernels.cu` and regenerate PTX.
-6. **Tokenizer / template**: add new tokenizer components to `bpe.go` and template features to `jinja_*.go` if required, and compare against Python `tokenizers` / `transformers`. Lookahead/lookbehind patterns are handled by the pure-Go `regexp2` fallback in `parsePattern`; decoder normalizers that transform the concatenated text (e.g. `Strip`) must also be handled by `textStreamDecoder` so streaming matches `Decode`.
+6. **Tokenizer / template**: add new tokenizer components to `bpe.go` and template features to `jinja_*.go` if required, and compare against Python `tokenizers` / `transformers`. Lookahead/lookbehind patterns are handled by the pure-Go `regexp2` fallback in `parsePattern`; decoder normalizers that transform the concatenated text (e.g. `Strip`) must also be handled by `textStreamDecoder` so streaming matches `Decode`. If the family has existing GGUF checkpoints, add config/canonicalization/tokenizer support in `gguf_model.go` / `gguf_tokenizer.go`; test loading a real GGUF on both CPU and CUDA.
 7. **Tests**:
    - Add the family to the synthetic model builder in `testutil_test.go` (load + `Generate` + `Chat` + close); `TestCUDASyntheticModels` will automatically compare CPU and CUDA logits when a GPU is present.
    - Prefer comparing real model logits with a PyTorch reference on CPU and CUDA; run the integration test with `GOFORMER_TEST_MODEL` (and `GOFORMER_TEST_DEVICE=cuda`).
@@ -186,7 +212,7 @@ The CPU implementation stores scratch buffers in `runState` (plus lazily allocat
 ## Extension Points
 
 - **New devices / backends (Metal, Vulkan, ROCm)**: implement `causalModel` and a `WithDevice` selector; generation, sampling and chat are device-independent.
-- **Quantization**: weights are uploaded through `uploadCUDAMatrix` (CUDA) and consumed linearly by CPU kernels. Adding int8/int4 storage means adding dequantizing matvec/GEMM kernels and a load option; the public API stays unchanged.
+- **Quantization**: `quant.go` owns block layouts and CPU dequant/dot paths; `cuda_ops.go` uploads compressed blocks and dispatches to `k_linear_*` / `k_embed_quant`. To add another GGUF quant type, add a `weightDType`, decode/encode mapping in `gguf.go`, `rowBytes`/block metadata and dequant/dot code in `quant.go`, and corresponding CUDA linear/embedding cases plus regenerated PTX. Quantized tensors can also be produced from other formats by populating raw block bytes and shape.
 - **MoE / MLA / SSM families**: `causalModel` is independent of layer type; a new family defines its own `forwardToken`/`forwardTokens`/`runState`. Prefill scratch layouts can follow the token-major (CPU) or dim-major (CUDA) convention.
 - **Batched decoding / continuous batching**: `generationState` owns all mutable state, so a future batch scheduler can create states per sequence and share weight buffers.
 - **Splitting into subpackages**: all internal code currently lives in one package, which keeps tests close to internals and lets platform assembly/kernels be called directly. If the package grows substantially, it can be split into `internal/tokenizer`, `internal/jinja`, `internal/model`, `internal/cpu` and `internal/cuda`; the registry and the `causalModel` interface are designed to survive that move.

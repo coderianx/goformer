@@ -15,6 +15,7 @@ const cudaPrefillChunk = 16
 type cudaMatrix struct {
 	ptr        uintptr
 	rows, cols int
+	dtype      weightDType // dtypeBF16 or a quantized weight dtype (zero means bf16)
 }
 
 type cudaVector struct {
@@ -32,10 +33,42 @@ func f32ToBF16(f float32) uint16 {
 	return uint16((u + r) >> 16)
 }
 
-// uploadMatrix copies a weight matrix to the device as row-major bf16. F32 and
-// F16 weights are converted to bf16 during the upload. Must be called inside
-// withCtx.
+// uploadMatrix copies a weight matrix to the device. Non-quantized weights are
+// converted to row-major bf16; quantized GGUF weights are uploaded in their
+// compressed block format and dequantized inside the linear kernels. Must be
+// called inside withCtx.
 func uploadCUDAMatrix(ctx *cudaContext, pool *cudaPool, t *tensor, rows, cols int) (cudaMatrix, error) {
+	if rows <= 0 || cols <= 0 {
+		return cudaMatrix{}, fmt.Errorf("cuda: empty weight matrix")
+	}
+	if t.dtype.quantized() {
+		rowBytes := t.dtype.rowBytes(cols)
+		nbytes := rows * rowBytes
+		if nbytes == 0 || len(t.raw) < nbytes {
+			return cudaMatrix{}, fmt.Errorf("cuda: quantized weight tensor has %d bytes, need %d for %dx%d %s", len(t.raw), nbytes, rows, cols, t.dtype)
+		}
+		ptr, err := pool.alloc(int64(nbytes))
+		if err != nil {
+			return cudaMatrix{}, err
+		}
+		if t.rowOrder == nil {
+			if err := ctx.copyHtoD(ptr, unsafe.Pointer(&t.raw[0]), nbytes); err != nil {
+				return cudaMatrix{}, err
+			}
+		} else {
+			buf := make([]byte, nbytes)
+			for r := 0; r < rows; r++ {
+				src := t.rowIndex(r)
+				copy(buf[r*rowBytes:(r+1)*rowBytes], t.raw[src*rowBytes:(src+1)*rowBytes])
+			}
+			if err := ctx.copyHtoD(ptr, unsafe.Pointer(&buf[0]), nbytes); err != nil {
+				return cudaMatrix{}, err
+			}
+			runtime.KeepAlive(buf)
+		}
+		return cudaMatrix{ptr: ptr, rows: rows, cols: cols, dtype: t.dtype}, nil
+	}
+
 	n := rows * cols
 	if n == 0 {
 		return cudaMatrix{}, fmt.Errorf("cuda: empty weight matrix")
@@ -46,13 +79,34 @@ func uploadCUDAMatrix(ctx *cudaContext, pool *cudaPool, t *tensor, rows, cols in
 	}
 	switch t.dtype {
 	case dtypeBF16:
-		if err := ctx.copyHtoD(ptr, unsafe.Pointer(&t.u16[0]), n*2); err != nil {
-			return cudaMatrix{}, err
+		if t.rowOrder == nil {
+			if err := ctx.copyHtoD(ptr, unsafe.Pointer(&t.u16[0]), n*2); err != nil {
+				return cudaMatrix{}, err
+			}
+		} else {
+			buf := make([]uint16, n)
+			for r := 0; r < rows; r++ {
+				src := t.rowIndex(r)
+				copy(buf[r*cols:(r+1)*cols], t.u16[src*cols:(src+1)*cols])
+			}
+			if err := ctx.copyHtoD(ptr, unsafe.Pointer(&buf[0]), n*2); err != nil {
+				return cudaMatrix{}, err
+			}
+			runtime.KeepAlive(buf)
 		}
 	case dtypeF32:
 		buf := make([]uint16, n)
-		for i := 0; i < n; i++ {
-			buf[i] = f32ToBF16(t.f32[i])
+		if t.rowOrder == nil {
+			for i := 0; i < n; i++ {
+				buf[i] = f32ToBF16(t.f32[i])
+			}
+		} else {
+			for r := 0; r < rows; r++ {
+				src := t.rowIndex(r)
+				for c := 0; c < cols; c++ {
+					buf[r*cols+c] = f32ToBF16(t.f32[src*cols+c])
+				}
+			}
 		}
 		if err := ctx.copyHtoD(ptr, unsafe.Pointer(&buf[0]), n*2); err != nil {
 			return cudaMatrix{}, err
@@ -60,17 +114,26 @@ func uploadCUDAMatrix(ctx *cudaContext, pool *cudaPool, t *tensor, rows, cols in
 		runtime.KeepAlive(buf)
 	case dtypeF16:
 		buf := make([]uint16, n)
-		for i := 0; i < n; i++ {
-			buf[i] = f32ToBF16(float16Table[t.u16[i]])
+		if t.rowOrder == nil {
+			for i := 0; i < n; i++ {
+				buf[i] = f32ToBF16(float16Table[t.u16[i]])
+			}
+		} else {
+			for r := 0; r < rows; r++ {
+				src := t.rowIndex(r)
+				for c := 0; c < cols; c++ {
+					buf[r*cols+c] = f32ToBF16(float16Table[t.u16[src*cols+c]])
+				}
+			}
 		}
 		if err := ctx.copyHtoD(ptr, unsafe.Pointer(&buf[0]), n*2); err != nil {
 			return cudaMatrix{}, err
 		}
 		runtime.KeepAlive(buf)
 	default:
-		return cudaMatrix{}, fmt.Errorf("cuda: unsupported weight dtype %d", t.dtype)
+		return cudaMatrix{}, fmt.Errorf("cuda: unsupported weight dtype %s", t.dtype)
 	}
-	return cudaMatrix{ptr: ptr, rows: rows, cols: cols}, nil
+	return cudaMatrix{ptr: ptr, rows: rows, cols: cols, dtype: dtypeBF16}, nil
 }
 
 // uploadCUDAVector copies a float32 vector to the device. Empty vectors are
@@ -296,8 +359,55 @@ func (s *cudaRunState) embedDM(table cudaMatrix, out uintptr, hidden, C int, sca
 		table.ptr, s.idsDev, out, hidden, C, scale)
 }
 
+func quantLinearKernel(d weightDType) (string, bool) {
+	switch d {
+	case dtypeQ4_0:
+		return "k_linear_q4_0", true
+	case dtypeQ4_1:
+		return "k_linear_q4_1", true
+	case dtypeQ5_0:
+		return "k_linear_q5_0", true
+	case dtypeQ5_1:
+		return "k_linear_q5_1", true
+	case dtypeQ8_0:
+		return "k_linear_q8_0", true
+	case dtypeQ4_K:
+		return "k_linear_q4_k", true
+	case dtypeQ5_K:
+		return "k_linear_q5_k", true
+	case dtypeQ6_K:
+		return "k_linear_q6_k", true
+	}
+	return "", false
+}
+
+// embedQuant gathers C token rows from a quantized embedding matrix into the
+// dim-major activation buffer [hidden][C].
+func (s *cudaRunState) embedQuant(table cudaMatrix, tokens []int, out uintptr, hidden, C int, scale float32) error {
+	if err := s.uploadTokenIDs(tokens); err != nil {
+		return err
+	}
+	rowBytes := table.dtype.rowBytes(table.cols)
+	return s.ctx.launch(s.stream, "k_embed_quant",
+		cudaGrid1D(hidden, 256), uint32(C), 1, 256, 1, 1,
+		table.ptr, s.idsDev, out, hidden, C, scale, int(table.dtype), rowBytes)
+}
+
 // linear computes Y = W*X + bias where X/Y are dim-major with C tokens.
+// Quantized matrices use kernels that dequantize weight blocks on the fly.
 func (s *cudaRunState) linear(W cudaMatrix, X uintptr, bias cudaVector, Y uintptr, C int) error {
+	if kernel, ok := quantLinearKernel(W.dtype); ok {
+		warpsPerBlock := 4
+		if C > 1 {
+			warpsPerBlock = 8
+		}
+		return s.ctx.launch(s.stream, kernel,
+			cudaGrid1D(W.rows, warpsPerBlock), 1, 1, uint32(warpsPerBlock*32), 1, 1,
+			W.ptr, X, bias.ptr, Y, W.rows, W.cols, C)
+	}
+	if W.dtype != dtypeBF16 && W.dtype != dtypeUnknown {
+		return fmt.Errorf("cuda: unsupported linear weight dtype %s", W.dtype)
+	}
 	if C == 1 {
 		const warpsPerBlock = 4
 		return s.ctx.launch(s.stream, "k_gemv_bf16",

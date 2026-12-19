@@ -47,6 +47,7 @@ type cudaGemmaModel struct {
 	finalSoftcap float32
 	embedScale   float32
 	isGemma3     bool
+	normAddOne   bool
 	act          string
 }
 
@@ -56,6 +57,9 @@ func estimateGemmaWeightBytes(m *gemmaModel) int64 {
 		bytes += int64(m.vocab) * int64(m.hidden) * 2
 	}
 	mat := func(t *tensor) int64 {
+		if t.dtype.quantized() {
+			return int64(t.dtype.rowBytes(t.shape[1])) * int64(t.shape[0])
+		}
 		return int64(t.shape[0]) * int64(t.shape[1]) * 2
 	}
 	vec := func(n int) int64 { return int64(n) * 4 }
@@ -93,6 +97,7 @@ func newCUDAGemmaModel(m *gemmaModel, ctx *cudaContext) (*cudaGemmaModel, error)
 		finalSoftcap:    m.finalSoftcap,
 		embedScale:      m.embedScale,
 		isGemma3:        m.isGemma3,
+		normAddOne:      m.normAddOne,
 		act:             m.act,
 	}
 	pool := newCUDAPool(ctx)
@@ -238,7 +243,11 @@ func (m *cudaGemmaModel) forwardChunk(tokens []int, startPos int, s *cudaRunStat
 	if err := s.ensureKV(startPos + C - 1); err != nil {
 		return err
 	}
-	if C == 1 {
+	if m.embed.dtype.quantized() {
+		if err := s.embedQuant(m.embed, tokens, s.x, m.hidden, C, m.embedScale); err != nil {
+			return err
+		}
+	} else if C == 1 {
 		if err := s.embed1d(m.embed, tokens[0], s.x, m.hidden, m.embedScale); err != nil {
 			return err
 		}
@@ -272,14 +281,14 @@ func (m *cudaGemmaModel) forwardChunk(tokens []int, startPos int, s *cudaRunStat
 		if err := s.copyBuf(s.residual, s.x, hC); err != nil {
 			return err
 		}
-		if err := s.rmsnorm(s.x, l.inputNorm, s.xn, m.hidden, C, m.normEps, true); err != nil {
+		if err := s.rmsnorm(s.x, l.inputNorm, s.xn, m.hidden, C, m.normEps, m.normAddOne); err != nil {
 			return err
 		}
 		if err := s.linear(l.qW, s.xn, cudaVector{}, s.q, C); err != nil {
 			return err
 		}
 		if m.isGemma3 {
-			if err := s.rmsnormHeads(s.q, l.qNorm, m.numHeads, m.headDim, C, m.normEps, true); err != nil {
+			if err := s.rmsnormHeads(s.q, l.qNorm, m.numHeads, m.headDim, C, m.normEps, m.normAddOne); err != nil {
 				return err
 			}
 		}
@@ -293,7 +302,7 @@ func (m *cudaGemmaModel) forwardChunk(tokens []int, startPos int, s *cudaRunStat
 				return err
 			}
 			if m.isGemma3 {
-				if err := s.rmsnormHeads(kptr, l.kNorm, m.numKV, m.headDim, 1, m.normEps, true); err != nil {
+				if err := s.rmsnormHeads(kptr, l.kNorm, m.numKV, m.headDim, 1, m.normEps, m.normAddOne); err != nil {
 					return err
 				}
 			}
@@ -309,7 +318,7 @@ func (m *cudaGemmaModel) forwardChunk(tokens []int, startPos int, s *cudaRunStat
 				return err
 			}
 			if m.isGemma3 {
-				if err := s.rmsnormHeads(s.kTmp, l.kNorm, m.numKV, m.headDim, C, m.normEps, true); err != nil {
+				if err := s.rmsnormHeads(s.kTmp, l.kNorm, m.numKV, m.headDim, C, m.normEps, m.normAddOne); err != nil {
 					return err
 				}
 			}
@@ -337,7 +346,7 @@ func (m *cudaGemmaModel) forwardChunk(tokens []int, startPos int, s *cudaRunStat
 		if err := s.linear(l.oW, s.attn, cudaVector{}, s.tmp, C); err != nil {
 			return err
 		}
-		if err := s.rmsnorm(s.tmp, l.postAttnNorm, s.tmp, m.hidden, C, m.normEps, true); err != nil {
+		if err := s.rmsnorm(s.tmp, l.postAttnNorm, s.tmp, m.hidden, C, m.normEps, m.normAddOne); err != nil {
 			return err
 		}
 		if err := s.add(s.residual, s.tmp, s.x, hC); err != nil {
@@ -348,7 +357,7 @@ func (m *cudaGemmaModel) forwardChunk(tokens []int, startPos int, s *cudaRunStat
 		if err := s.copyBuf(s.residual, s.x, hC); err != nil {
 			return err
 		}
-		if err := s.rmsnorm(s.x, l.preFFNorm, s.xn, m.hidden, C, m.normEps, true); err != nil {
+		if err := s.rmsnorm(s.x, l.preFFNorm, s.xn, m.hidden, C, m.normEps, m.normAddOne); err != nil {
 			return err
 		}
 		if err := s.linear(l.gateW, s.xn, cudaVector{}, s.gate, C); err != nil {
@@ -373,14 +382,14 @@ func (m *cudaGemmaModel) forwardChunk(tokens []int, startPos int, s *cudaRunStat
 		if err := s.linear(l.downW, s.gate, cudaVector{}, s.tmp, C); err != nil {
 			return err
 		}
-		if err := s.rmsnorm(s.tmp, l.postFFNorm, s.tmp, m.hidden, C, m.normEps, true); err != nil {
+		if err := s.rmsnorm(s.tmp, l.postFFNorm, s.tmp, m.hidden, C, m.normEps, m.normAddOne); err != nil {
 			return err
 		}
 		if err := s.add(s.residual, s.tmp, s.x, hC); err != nil {
 			return err
 		}
 	}
-	if err := s.rmsnorm(s.x, m.norm, s.x, m.hidden, C, m.normEps, true); err != nil {
+	if err := s.rmsnorm(s.x, m.norm, s.x, m.hidden, C, m.normEps, m.normAddOne); err != nil {
 		return err
 	}
 	if C == 1 {

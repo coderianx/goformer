@@ -77,6 +77,7 @@ func readIndexShards(dir string) ([]string, error) {
 type weightStore struct {
 	files   []*safetensorsFile
 	tensors map[string]*tensor
+	closeFn func() error // optional additional backing file close (e.g. GGUF mmap)
 }
 
 func openWeightStore(dir string) (*weightStore, error) {
@@ -118,6 +119,12 @@ func (ws *weightStore) close() error {
 		if err := f.close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+	if ws.closeFn != nil {
+		if err := ws.closeFn(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		ws.closeFn = nil
 	}
 	ws.files = nil
 	ws.tensors = nil
@@ -162,6 +169,12 @@ func checkMatrix(t *tensor, name string, rows, cols int) error {
 	if r != rows || c != cols {
 		return fmt.Errorf("tensor %s: expected shape [%d %d], got [%d %d]", name, rows, cols, r, c)
 	}
+	if t.dtype.quantized() {
+		bs := t.dtype.quantBlockSize()
+		if cols%bs != 0 {
+			return fmt.Errorf("tensor %s: quantized dtype %s requires columns divisible by %d, got %d", name, t.dtype, bs, cols)
+		}
+	}
 	return nil
 }
 
@@ -180,6 +193,9 @@ func checkVector(t *tensor, name string, n int) error {
 func toFloat32Vec(t *tensor, name string) ([]float32, error) {
 	if len(t.shape) != 1 {
 		return nil, fmt.Errorf("tensor %s: expected 1D shape, got %v", name, t.shape)
+	}
+	if t.dtype.quantized() {
+		return nil, fmt.Errorf("tensor %s: quantized dtype %s is not supported for 1D vectors (norms/biases must be F32/F16/BF16)", name, t.dtype)
 	}
 	n := t.shape[0]
 	out := make([]float32, n)
@@ -293,55 +309,116 @@ func LoadModel(modelID string, opts ...LoadOption) (*CausalLM, error) {
 	if err != nil {
 		return nil, err
 	}
-	dir, local, err := resolveModelDir(modelID, lc)
-	if err != nil {
+
+	var dir string
+	var local bool
+	var ggufPath string
+	if filePath, isFile, err := localGGUFFileInput(modelID); err != nil {
 		return nil, err
-	}
-	if !local {
-		files := []remoteFile{
-			{name: "config.json"},
-			{name: "generation_config.json", optional: true},
-			{name: "model.safetensors.index.json", optional: true},
-		}
-		if err := lc.ensureFiles(dir, modelID, files); err != nil {
+	} else if isFile {
+		dir = filepath.Dir(filePath)
+		local = true
+		ggufPath = filePath
+	} else {
+		dir, local, err = resolveModelDir(modelID, lc)
+		if err != nil {
 			return nil, err
 		}
-		if localFileExists(dir, "model.safetensors.index.json") {
-			shards, err := readIndexShards(dir)
+		ggufName := lc.ggufFile
+		if ggufName == "" && local &&
+			!localFileExists(dir, "model.safetensors") &&
+			!localFileExists(dir, "model.safetensors.index.json") {
+			name, err := singleLocalGGUF(dir)
 			if err != nil {
 				return nil, err
 			}
-			rf := make([]remoteFile, len(shards))
-			for i, s := range shards {
-				rf[i] = remoteFile{name: s}
-			}
-			if err := lc.ensureFiles(dir, modelID, rf); err != nil {
+			ggufName = name
+		}
+		if ggufName != "" {
+			p, safe, err := resolveGGUFFilePath(dir, ggufName)
+			if err != nil {
 				return nil, err
 			}
-		} else {
-			if err := lc.ensureFiles(dir, modelID, []remoteFile{{name: "model.safetensors"}}); err != nil {
+			if !local {
+				files := []remoteFile{
+					{name: safe},
+					{name: "generation_config.json", optional: true},
+				}
+				if err := lc.ensureFiles(dir, modelID, files); err != nil {
+					return nil, err
+				}
+			}
+			if !localFileExists(dir, safe) {
+				return nil, fmt.Errorf("GGUF file not found: %s", p)
+			}
+			ggufPath = p
+		} else if !local {
+			files := []remoteFile{
+				{name: "config.json"},
+				{name: "generation_config.json", optional: true},
+				{name: "model.safetensors.index.json", optional: true},
+			}
+			if err := lc.ensureFiles(dir, modelID, files); err != nil {
 				return nil, err
+			}
+			if localFileExists(dir, "model.safetensors.index.json") {
+				shards, err := readIndexShards(dir)
+				if err != nil {
+					return nil, err
+				}
+				rf := make([]remoteFile, len(shards))
+				for i, s := range shards {
+					rf[i] = remoteFile{name: s}
+				}
+				if err := lc.ensureFiles(dir, modelID, rf); err != nil {
+					return nil, err
+				}
+			} else {
+				if err := lc.ensureFiles(dir, modelID, []remoteFile{{name: "model.safetensors"}}); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
 
-	if !localFileExists(dir, "config.json") {
-		return nil, fmt.Errorf("config.json not found in %s", dir)
+	var cfg *modelConfig
+	var gen genDefaults
+	var ws *weightStore
+	if ggufPath != "" {
+		g, err := openGGUF(ggufPath)
+		if err != nil {
+			return nil, err
+		}
+		cfg, err = modelConfigFromGGUF(g)
+		if err != nil {
+			_ = g.close()
+			return nil, err
+		}
+		gen = loadGenDefaults(dir, cfg)
+		ws, err = weightStoreFromGGUF(g, cfg)
+		if err != nil {
+			_ = g.close()
+			return nil, err
+		}
+	} else {
+		if !localFileExists(dir, "config.json") {
+			return nil, fmt.Errorf("config.json not found in %s", dir)
+		}
+		configBytes, err := os.ReadFile(filepath.Join(dir, "config.json"))
+		if err != nil {
+			return nil, err
+		}
+		cfg, err = parseModelConfig(configBytes)
+		if err != nil {
+			return nil, err
+		}
+		gen = loadGenDefaults(dir, cfg)
+		ws, err = openWeightStore(dir)
+		if err != nil {
+			return nil, err
+		}
 	}
-	configBytes, err := os.ReadFile(filepath.Join(dir, "config.json"))
-	if err != nil {
-		return nil, err
-	}
-	cfg, err := parseModelConfig(configBytes)
-	if err != nil {
-		return nil, err
-	}
-	gen := loadGenDefaults(dir, cfg)
 
-	ws, err := openWeightStore(dir)
-	if err != nil {
-		return nil, err
-	}
 	builder, ok := architectureBuilderFor(cfg.ModelType)
 	if !ok {
 		ws.close()

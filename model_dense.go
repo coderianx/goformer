@@ -291,25 +291,48 @@ func newDenseModel(cfg *modelConfig, ws *weightStore) (*denseModel, error) {
 			return nil, err
 		}
 		if cfg.ModelType == "phi3" {
-			// Phi-3/3.5/Phi-4 fuse QKV and gate/up projections into single
-			// matrices. Expose contiguous row views so the rest of the dense
-			// forward path stays unchanged.
-			qkv, err := mustMatrix(ws, prefixes, p+"self_attn.qkv_proj.weight", qDim+2*kvDim, hidden)
-			if err != nil {
-				return nil, err
+			// Phi-3/3.5/Phi-4 checkpoints usually fuse QKV and gate/up
+			// projections into single matrices (HF safetensors and GGUF).
+			// Expose contiguous row views so the rest of the dense forward
+			// path stays unchanged. Some converted checkpoints keep separate
+			// projections; accept those too.
+			if _, _, fused := pickTensor(ws, prefixes, p+"self_attn.qkv_proj.weight"); fused {
+				qkv, err := mustMatrix(ws, prefixes, p+"self_attn.qkv_proj.weight", qDim+2*kvDim, hidden)
+				if err != nil {
+					return nil, err
+				}
+				l.qW = sliceTensorRows(qkv, 0, qDim)
+				l.kW = sliceTensorRows(qkv, qDim, kvDim)
+				l.vW = sliceTensorRows(qkv, qDim+kvDim, kvDim)
+			} else {
+				if l.qW, err = mustMatrix(ws, prefixes, p+"self_attn.q_proj.weight", qDim, hidden); err != nil {
+					return nil, err
+				}
+				if l.kW, err = mustMatrix(ws, prefixes, p+"self_attn.k_proj.weight", kvDim, hidden); err != nil {
+					return nil, err
+				}
+				if l.vW, err = mustMatrix(ws, prefixes, p+"self_attn.v_proj.weight", kvDim, hidden); err != nil {
+					return nil, err
+				}
 			}
-			l.qW = sliceTensorRows(qkv, 0, qDim)
-			l.kW = sliceTensorRows(qkv, qDim, kvDim)
-			l.vW = sliceTensorRows(qkv, qDim+kvDim, kvDim)
 			if l.oW, err = mustMatrix(ws, prefixes, p+"self_attn.o_proj.weight", hidden, qDim); err != nil {
 				return nil, err
 			}
-			gateUp, err := mustMatrix(ws, prefixes, p+"mlp.gate_up_proj.weight", 2*inter, hidden)
-			if err != nil {
-				return nil, err
+			if _, _, fused := pickTensor(ws, prefixes, p+"mlp.gate_up_proj.weight"); fused {
+				gateUp, err := mustMatrix(ws, prefixes, p+"mlp.gate_up_proj.weight", 2*inter, hidden)
+				if err != nil {
+					return nil, err
+				}
+				l.gateW = sliceTensorRows(gateUp, 0, inter)
+				l.upW = sliceTensorRows(gateUp, inter, inter)
+			} else {
+				if l.gateW, err = mustMatrix(ws, prefixes, p+"mlp.gate_proj.weight", inter, hidden); err != nil {
+					return nil, err
+				}
+				if l.upW, err = mustMatrix(ws, prefixes, p+"mlp.up_proj.weight", inter, hidden); err != nil {
+					return nil, err
+				}
 			}
-			l.gateW = sliceTensorRows(gateUp, 0, inter)
-			l.upW = sliceTensorRows(gateUp, inter, inter)
 			if l.downW, err = mustMatrix(ws, prefixes, p+"mlp.down_proj.weight", hidden, inter); err != nil {
 				return nil, err
 			}
@@ -376,10 +399,23 @@ func newDenseModel(cfg *modelConfig, ws *weightStore) (*denseModel, error) {
 // a 2D tensor without copying the underlying data.
 func sliceTensorRows(t *tensor, startRow, rows int) *tensor {
 	cols := t.shape[1]
+	if t.rowOrder != nil {
+		// Materialize the requested logical rows contiguously.
+		nt, err := materializeTensorRows(t, startRow, rows)
+		if err != nil {
+			panic(err)
+		}
+		return nt
+	}
+	nt := &tensor{dtype: t.dtype, shape: []int{rows, cols}}
+	if t.dtype.quantized() {
+		rowBytes := t.dtype.rowBytes(cols)
+		nt.raw = t.raw[startRow*rowBytes : (startRow+rows)*rowBytes]
+		return nt
+	}
 	off := startRow * cols
 	n := rows * cols
 	elemSize := t.dtype.size()
-	nt := &tensor{dtype: t.dtype, shape: []int{rows, cols}}
 	nt.raw = t.raw[off*elemSize : (off+n)*elemSize]
 	if t.f32 != nil {
 		nt.f32 = t.f32[off : off+n]
@@ -570,4 +606,28 @@ func (m *denseModel) logitsCPU(st *runState, out []float32) {
 			out[i] = cap * float32(math.Tanh(float64(out[i]/cap)))
 		}
 	}
+}
+
+// materializeTensorRows copies logical rows [startRow, startRow+rows) of a
+// possibly row-permuted tensor into a new contiguous tensor.
+func materializeTensorRows(t *tensor, startRow, rows int) (*tensor, error) {
+	cols := t.shape[1]
+	nt := &tensor{dtype: t.dtype, shape: []int{rows, cols}}
+	if t.dtype.quantized() {
+		rb := t.dtype.rowBytes(cols)
+		nt.raw = make([]byte, rows*rb)
+		for r := 0; r < rows; r++ {
+			src := t.rowIndex(startRow + r)
+			copy(nt.raw[r*rb:(r+1)*rb], t.raw[src*rb:(src+1)*rb])
+		}
+		return nt, nil
+	}
+	elemSize := t.dtype.size()
+	nt.raw = make([]byte, rows*cols*elemSize)
+	for r := 0; r < rows; r++ {
+		src := t.rowIndex(startRow + r)
+		soff := src * cols * elemSize
+		copy(nt.raw[r*cols*elemSize:(r+1)*cols*elemSize], t.raw[soff:soff+cols*elemSize])
+	}
+	return nt, nil
 }

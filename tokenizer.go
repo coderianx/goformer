@@ -75,9 +75,45 @@ func LoadTokenizer(modelID string, opts ...LoadOption) (*Tokenizer, error) {
 			o(cfg)
 		}
 	}
+	if filePath, isFile, err := localGGUFFileInput(modelID); err != nil {
+		return nil, err
+	} else if isFile {
+		if localFileExists(filepath.Dir(filePath), "tokenizer.json") {
+			return loadTokenizerFromDir(filepath.Dir(filePath))
+		}
+		return loadGGUFTokenizerFile(filePath)
+	}
 	dir, local, err := resolveModelDir(modelID, cfg)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.ggufFile != "" {
+		ggufPath, safe, err := resolveGGUFFilePath(dir, cfg.ggufFile)
+		if err != nil {
+			return nil, err
+		}
+		if !local {
+			files := []remoteFile{
+				{name: safe},
+				{name: "tokenizer.json", optional: true},
+				{name: "tokenizer_config.json", optional: true},
+				{name: "chat_template.jinja", optional: true},
+				{name: "chat_template.json", optional: true},
+			}
+			if err := cfg.ensureFiles(dir, modelID, files); err != nil {
+				return nil, err
+			}
+		}
+		// Prefer a real tokenizer.json when it exists next to the GGUF file
+		// (for example the original repository files); otherwise synthesize
+		// from GGUF tokenizer metadata.
+		if localFileExists(dir, "tokenizer.json") {
+			return loadTokenizerFromDir(dir)
+		}
+		if !localFileExists(dir, safe) {
+			return nil, fmt.Errorf("GGUF file not found: %s", ggufPath)
+		}
+		return loadGGUFTokenizerFile(ggufPath)
 	}
 	if !local {
 		files := []remoteFile{
@@ -89,6 +125,17 @@ func LoadTokenizer(modelID string, opts ...LoadOption) (*Tokenizer, error) {
 		if err := cfg.ensureFiles(dir, modelID, files); err != nil {
 			return nil, err
 		}
+		return loadTokenizerFromDir(dir)
+	}
+	if localFileExists(dir, "tokenizer.json") {
+		return loadTokenizerFromDir(dir)
+	}
+	name, err := singleLocalGGUF(dir)
+	if err != nil {
+		return nil, err
+	}
+	if name != "" {
+		return loadGGUFTokenizerFile(filepath.Join(dir, name))
 	}
 	return loadTokenizerFromDir(dir)
 }

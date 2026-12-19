@@ -2,6 +2,49 @@
 
 All notable changes to Goformer are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-19
+
+### Added
+
+- **GGUF v2/v3 loading** via `WithGGUFFile(name)` for Hub repositories and local directories, or by passing a local `.gguf` file path directly to `LoadModel` / `LoadTokenizer`:
+  - Memory-mapped GGUF parser for typed metadata (all GGUF scalar/string/array types), tensor infos, alignment padding and tensor views with strict bounds/type validation.
+  - Model configuration derived from GGUF metadata for all seven supported families (`qwen2`, `llama`, `qwen3`, `gemma2`, `gemma3`, `mistral`, `phi3`), including GQA heads, explicit/derived head dims, RoPE base/scale metadata (`linear`, `yarn`, `llama3`), LongRoPE short/long factor tensors (Phi-3.5 / Phi-4-mini), Llama 3.x `rope_freqs.weight` frequency factors, sliding-window settings, Gemma softcaps/norm offsets, tied/untied `output.weight` detection, and token IDs / EOS turn tokens.
+  - Canonical tensor mapping from GGUF names to the dense/Gemma loaders: Llama/Mistral Q/K row un-permutation (`rowOrder`), Phi-3 fused `attn_qkv` / `ffn_up` (`gate_up_proj`) mapping with separate-projection fallback, Gemma 2/3 four-norm mapping and pre-added `+1` norm handling, and ignoring auxiliary tensors (vision towers, rope factors, etc.).
+- **Quantized weights and kernels**:
+  - Supported GGML formats: `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0` (32-element blocks) and `Q4_K`, `Q5_K`, `Q6_K` (256-element super-blocks), plus F32/F16/BF16. Covers common Q4_K_M, Q5_K_M, Q6_K and Q8_0 GGUF files, including mixed-format files where 256-column alignment falls back to legacy formats.
+  - CPU: blockwise dequantization, direct quantized dot products for decode (`dotQuantRow`, no full-row materialization), dequantize-once-per-row prefill reuse, quantized embedding lookups and lm_head/tied output support; weights remain compressed and memory-mapped.
+  - CUDA: quantized weight upload in compressed block format (no expanded copies), fused `k_linear_q4_0/q4_1/q5_0/q5_1/q8_0/q4_k/q5_k/q6_k` kernels for decode and batched prefill (up to 16 tokens), quantized embedding kernel `k_embed_quant`, and compressed-VRAM size estimates. Register-unrolled accumulators avoid local-memory spills.
+  - `tensor` gained quantized dtypes, row slicing for fused Phi-3 quantized projections, optional `rowOrder` row permutation and quantized scratch pools.
+- **Tokenizer reconstruction from GGUF metadata**:
+  - GPT-2-style GGUF tokenizers (`tokenizer.ggml.model=gpt2`): vocab/merges/token types, added-token classification (control/user-defined/unused), NFC normalizer for Qwen, pre-tokenizer presets for Qwen2/Qwen3, Llama 3 (`llama-bpe`), Phi-4/Phi-4-mini (`gpt-4o`/`phi4` regex variants), BOS/EOS post-processors, GGUF chat templates.
+  - SentencePiece-style GGUF tokenizers (`tokenizer.ggml.model=llama`): score-based BPE merging (`bpeModel.scoreMode`), Phi-3/3.5 normalizer and Strip decoding, Mistral Metaspace pre-tokenizer, byte-fallback tokens, Phi-3 rstrip added-token behavior, BOS post-processor, chat templates. Covers Mistral/Ministral/Phi-3/Phi-3.5 GGUF metadata tokenizers; Gemma GGUF metadata requires a sibling `tokenizer.json` (clear error otherwise).
+  - `LoadTokenizer` prefers a real `tokenizer.json` next to the GGUF file/repo when available, falling back to GGUF metadata; local directories with a single `.gguf` are auto-detected.
+- **Tests**:
+  - Golden dequantization tests for all eight quantized formats from llama.cpp reference formulas (byte-level fixtures with selected values and SHA-256 over the full dequantized row), direct-dot vs dequantize+dot checks, matrix-vector and row-slicing checks.
+  - GGUF test writer and tests for parser success/error paths (bad magic/version/type/offsets/truncation), metadata→config mapping for Qwen2/Mistral/Llama/Phi-3/Gemma 2, canonical names and Llama Q/K permutation.
+  - Synthetic end-to-end GGUF models on CPU and CUDA: 256-dim Qwen2 model with every quant format in one model (mixed Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K plus F32 norms), fused Phi-3 with LongRoPE, and Gemma 2 with pre-added norms and sliding window; CPU/CUDA logits and greedy generation parity.
+  - GGUF metadata tokenizer tests for GPT-2-style and SentencePiece score-BPE flows.
+
+### Changed
+
+- `LoadModel` / `LoadTokenizer` source resolution now supports local `.gguf` file paths, single-GGUF directories, and `WithGGUFFile` on Hub repositories; `weightStore` can be backed by a GGUF mmap and closes it on `Close`.
+- Dense and Gemma CPU/CUDA paths consume `tensor.dtype` quantized views transparently; model config gained `NormStoredWithOne` for GGUF Gemma norms; `gemmaModel` / `cudaGemmaModel` honor it.
+- Version bumped to `0.4.0`; README, architecture guide and contributing guide updated with GGUF/quantization usage, format support, verified numbers and limitations.
+
+### Verified
+
+- Real quantized GGUF checkpoints (PyTorch `transformers` 5.24 / `gguf` 0.19 reference where noted):
+  - `Qwen/Qwen2.5-0.5B-Instruct-GGUF` Q4_K_M: max logit diff ~6.6e-5 CPU / ~3.7e-5 CUDA, 8 greedy tokens exact vs PyTorch.
+  - `Qwen2.5` Q5_K_M and Q8_0: CPU vs CUDA logits ~4e-5, greedy tokens identical.
+  - `Qwen3-0.6B` Q8_0: CPU vs CUDA ~4.7e-5, tokens identical.
+  - `Llama-3.2-1B-Instruct` Q4_K_M: CPU vs PyTorch ~4.2e-5, tokens exact ("The capital of France is Paris.").
+  - `gemma-2-2b-it` Q4_K_M: CPU vs PyTorch ~4.3e-5, tokens exact.
+  - `Phi-3.5-mini-instruct` Q4_K_M: CPU vs PyTorch ~1.3e-4, tokens exact.
+  - `gemma-3-1b-it` Q4_K_M, `Phi-4-mini-instruct` Q4_K_M, `Mistral-7B-Instruct-v0.3` Q4_K_M: CPU vs CUDA ~7.4e-5 / ~6.5e-5 / ~3.1e-5 and identical greedy tokens; coherent answers to "What is the capital of France?".
+- GGUF metadata tokenizers match the original `tokenizer.json` tokenizers on mixed text/templates for Qwen2.5, Qwen3, Llama 3.2, Phi-4-mini, Mistral 7B v0.3 and Phi-3.5-mini (zero encode/decode mismatches) and chat template rendering/tokenization for Phi-3.5/Phi-4-mini; Mistral GGUF metadata ships its own older template as expected.
+- Short-prompt CUDA generation after warmup (RTX 4060 Laptop 8 GB): Qwen2.5-0.5B Q4_K_M ~116 tok/s and Q8_0 ~104 tok/s; Llama-3.2-1B Q4_K_M ~49 tok/s; Gemma-3-1B Q4_K_M ~41 tok/s; Phi-4-mini Q4_K_M ~20 tok/s; Phi-3.5-mini Q4_K_M ~19 tok/s; Gemma-2-2B Q4_K_M ~19 tok/s; Mistral-7B Q4_K_M ~10.5 tok/s. CPU Qwen2.5-0.5B Q4_K_M ~16 tok/s, Q8_0 ~20 tok/s; Mistral-7B Q4_K_M ~0.8 tok/s.
+- `go test ./...`, `go test -race ./...`, `go vet ./...`, `CGO_ENABLED=0 go test ./...` and cross-builds for linux/arm64, darwin/arm64, windows/amd64 and linux/386 pass.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

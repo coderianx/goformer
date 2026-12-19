@@ -54,6 +54,9 @@ func estimateDenseWeightBytes(m *denseModel) int64 {
 		bytes += int64(m.vocab) * int64(m.hidden) * 2
 	}
 	mat := func(t *tensor) int64 {
+		if t.dtype.quantized() {
+			return int64(t.dtype.rowBytes(t.shape[1])) * int64(t.shape[0])
+		}
 		return int64(t.shape[0]) * int64(t.shape[1]) * 2
 	}
 	vec := func(n int) int64 { return int64(n) * 4 }
@@ -253,7 +256,11 @@ func (m *cudaDenseModel) forwardChunk(tokens []int, startPos int, s *cudaRunStat
 	if err := s.ensureKV(startPos + C - 1); err != nil {
 		return err
 	}
-	if C == 1 {
+	if m.embed.dtype.quantized() {
+		if err := s.embedQuant(m.embed, tokens, s.x, m.hidden, C, m.embedScale); err != nil {
+			return err
+		}
+	} else if C == 1 {
 		if err := s.embed1d(m.embed, tokens[0], s.x, m.hidden, m.embedScale); err != nil {
 			return err
 		}
