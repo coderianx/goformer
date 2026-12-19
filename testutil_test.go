@@ -181,8 +181,13 @@ func writeSyntheticModelDir(t *testing.T, family, dtype string) string {
 	add("norm.weight", []int{synthHidden}, normVec(synthHidden))
 	for i := 0; i < synthLayers; i++ {
 		p := "layers." + itoa(i) + "."
-		add(p+"input_layernorm.weight", []int{synthHidden}, normVec(synthHidden))
+		if family != "olmo2" {
+			add(p+"input_layernorm.weight", []int{synthHidden}, normVec(synthHidden))
+		}
 		add(p+"post_attention_layernorm.weight", []int{synthHidden}, normVec(synthHidden))
+		if family == "olmo2" {
+			add(p+"post_feedforward_layernorm.weight", []int{synthHidden}, normVec(synthHidden))
+		}
 		if isGemma {
 			add(p+"pre_feedforward_layernorm.weight", []int{synthHidden}, normVec(synthHidden))
 			add(p+"post_feedforward_layernorm.weight", []int{synthHidden}, normVec(synthHidden))
@@ -206,6 +211,9 @@ func writeSyntheticModelDir(t *testing.T, family, dtype string) string {
 			if family == "qwen3" || family == "gemma3cg" {
 				add(p+"self_attn.q_norm.weight", []int{headDim}, normVec(headDim))
 				add(p+"self_attn.k_norm.weight", []int{headDim}, normVec(headDim))
+			} else if family == "olmo2" {
+				add(p+"self_attn.q_norm.weight", []int{qDim}, normVec(qDim))
+				add(p+"self_attn.k_norm.weight", []int{kvDim}, normVec(kvDim))
 			}
 			add(p+"mlp.gate_proj.weight", []int{synthInter, synthHidden}, randMat(synthInter, synthHidden, 0.06))
 			add(p+"mlp.up_proj.weight", []int{synthInter, synthHidden}, randMat(synthInter, synthHidden, 0.06))
@@ -278,6 +286,28 @@ func writeSyntheticModelDir(t *testing.T, family, dtype string) string {
 		}
 		config = textConfig
 		entries = append(entries, stEntry{name: "lm_head.weight", shape: []int{synthVocab, synthHidden}, vals: randMat(synthVocab, synthHidden, 0.06)})
+	case "olmo2":
+		textConfig["architectures"] = []string{"Olmo2ForCausalLM"}
+		textConfig["model_type"] = "olmo2"
+		textConfig["tie_word_embeddings"] = false
+		textConfig["rope_theta"] = 500000.0
+		config = textConfig
+		entries = append(entries, stEntry{name: "lm_head.weight", shape: []int{synthVocab, synthHidden}, vals: randMat(synthVocab, synthHidden, 0.06)})
+	case "granite":
+		textConfig["architectures"] = []string{"GraniteForCausalLM"}
+		textConfig["model_type"] = "granite"
+		textConfig["embedding_multiplier"] = 2.0
+		textConfig["residual_multiplier"] = 0.5
+		textConfig["attention_multiplier"] = 0.0625
+		textConfig["logits_scaling"] = 4.0
+		textConfig["rope_theta"] = 5000000.0
+		config = textConfig
+	case "smollm3":
+		textConfig["architectures"] = []string{"SmolLM3ForCausalLM"}
+		textConfig["model_type"] = "smollm3"
+		textConfig["no_rope_layers"] = []int{1, 0}
+		textConfig["rope_theta"] = 5000000.0
+		config = textConfig
 	case "gemma3cg":
 		textCfg := map[string]any{
 			"model_type":              "gemma3_text",

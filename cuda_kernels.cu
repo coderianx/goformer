@@ -489,6 +489,109 @@ extern "C" __global__ void k_attention_dm(const float *q, const float *kCache, c
 }
 
 // ---------------------------------------------------------------------------
+// Paged KV cache attention / append / gather (continuous batching)
+// ---------------------------------------------------------------------------
+
+// Copies dim-major projection src[kvDim][C] into paged K/V cache pages at each
+// item's token position (positions[c]) using its page table.
+extern "C" __global__ void k_append_kv_paged(float *pages, const float *src, const int *positions, const int *pageTables,
+                                             int tableStride, int C, int kvDim, int pageSize) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int total = kvDim * C;
+  if (idx >= total) return;
+  int c = idx / kvDim;
+  int d = idx - c * kvDim;
+  int pos = positions[c];
+  int blockIdxLogical = pos / pageSize;
+  int phys = pageTables[(long)c * tableStride + blockIdxLogical];
+  int slot = pos - blockIdxLogical * pageSize;
+  long off = ((long)phys * pageSize + slot) * kvDim + d;
+  pages[off] = src[(long)d * C + c];
+}
+
+// Causal attention over paged KV caches. One warp per (query token, head).
+// Each item c has its own position and page table (same table for multiple
+// tokens of one sequence during prefill; different tables for batched decode).
+extern "C" __global__ void k_attention_paged_dm(const float *q, const float *kPages, const float *vPages, float *out,
+                                                const int *positions, const int *pageTables, int tableStride,
+                                                int numHeads, int numKVHeads, int headDim, int C, int pageSize,
+                                                int window, float scale, float softcap) {
+  int warpsPerBlock = blockDim.x >> 5;
+  int warp = threadIdx.x >> 5;
+  int lane = threadIdx.x & 31;
+  int task = blockIdx.x * warpsPerBlock + warp;
+  if (task >= numHeads * C) return;
+  int c = task / numHeads;
+  int h = task - c * numHeads;
+  int pos = positions[c];
+  int group = numHeads / numKVHeads;
+  int kvh = h / group;
+  int kvDim = numKVHeads * headDim;
+  const int *pt = pageTables + (long)c * tableStride;
+
+  float qv[8];
+#pragma unroll
+  for (int t = 0; t < 8; ++t) {
+    int d = lane + t * 32;
+    qv[t] = (d < headDim) ? q[((long)h * headDim + d) * C + c] : 0.0f;
+  }
+  float acc[8];
+#pragma unroll
+  for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+
+  float m = -1e30f;
+  float l = 0.0f;
+  int startKey = 0;
+  if (window > 0 && pos - window + 1 > 0) startKey = pos - window + 1;
+  for (int j = startKey; j <= pos; ++j) {
+    int logical = j / pageSize;
+    int slot = j - logical * pageSize;
+    int phys = pt[logical];
+    long off = ((long)phys * pageSize + slot) * kvDim + kvh * headDim;
+    const float *kj = kPages + off;
+    float dot = 0.0f;
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+      int d = lane + t * 32;
+      if (d < headDim) dot += qv[t] * kj[d];
+    }
+    dot = warp_sum(dot);
+    dot = warp_bcast0(dot);
+    float score = dot * scale;
+    if (softcap > 0.0f) score = softcap * fast_tanh(score / softcap);
+    float newM = score > m ? score : m;
+    float alpha = fast_exp(m - newM);
+    float p = fast_exp(score - newM);
+    l = l * alpha + p;
+    const float *vj = vPages + off;
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+      int d = lane + t * 32;
+      if (d < headDim) acc[t] = acc[t] * alpha + p * vj[d];
+    }
+    m = newM;
+  }
+  float inv = 1.0f / l;
+#pragma unroll
+  for (int t = 0; t < 8; ++t) {
+    int d = lane + t * 32;
+    if (d < headDim) out[((long)h * headDim + d) * C + c] = acc[t] * inv;
+  }
+}
+
+// Gathers K selected token columns from a dim-major [n][C] buffer into
+// dim-major [n][K] (used to compute lm_head only for requested batch items).
+extern "C" __global__ void k_gather_cols(const float *src, const int *sel, float *out, int n, int C, int K) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  int total = n * K;
+  if (idx >= total) return;
+  int d = idx / K;
+  int k = idx - d * K;
+  int s = sel[k];
+  out[(long)d * K + k] = src[(long)d * C + s];
+}
+
+// ---------------------------------------------------------------------------
 // Elementwise kernels (contiguous buffers)
 // ---------------------------------------------------------------------------
 
@@ -510,6 +613,11 @@ extern "C" __global__ void k_gelu(float *x, int n) {
 extern "C" __global__ void k_mul(float *a, const float *b, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) a[i] *= b[i];
+}
+
+extern "C" __global__ void k_add_scaled_inplace(float *a, const float *b, float alpha, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) a[i] += b[i] * alpha;
 }
 
 extern "C" __global__ void k_add_inplace(float *a, const float *b, int n) {

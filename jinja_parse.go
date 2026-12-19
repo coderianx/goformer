@@ -123,6 +123,10 @@ func (p *tmplParser) parseBlock(stops []string) ([]tmplNode, string, error) {
 					return nil, "", err
 				}
 				nodes = append(nodes, n)
+			case "generation", "endgeneration":
+				// Transformers assistant-span markers are transparent when
+				// rendering a chat prompt.
+				p.pos++
 			default:
 				return nil, "", fmt.Errorf("line %d: unsupported template tag {%% %s %%}", tok.line, stmt)
 			}
@@ -568,7 +572,7 @@ func (p *exprParser) parseNot() (exprNode, error) {
 }
 
 func (p *exprParser) parseComparison() (exprNode, error) {
-	l, err := p.parseAdd()
+	l, err := p.parseConcat()
 	if err != nil {
 		return nil, err
 	}
@@ -576,7 +580,7 @@ func (p *exprParser) parseComparison() (exprNode, error) {
 		t := p.cur()
 		if t.kind == exprOp && (t.text == "==" || t.text == "!=" || t.text == "<" || t.text == ">" || t.text == "<=" || t.text == ">=") {
 			p.next()
-			r, err := p.parseAdd()
+			r, err := p.parseConcat()
 			if err != nil {
 				return nil, err
 			}
@@ -585,7 +589,7 @@ func (p *exprParser) parseComparison() (exprNode, error) {
 		}
 		if p.isIdent("in") {
 			p.next()
-			r, err := p.parseAdd()
+			r, err := p.parseConcat()
 			if err != nil {
 				return nil, err
 			}
@@ -595,7 +599,7 @@ func (p *exprParser) parseComparison() (exprNode, error) {
 		if p.isIdent("not") && p.peek(1).kind == exprIdent && p.peek(1).text == "in" {
 			p.next()
 			p.next()
-			r, err := p.parseAdd()
+			r, err := p.parseConcat()
 			if err != nil {
 				return nil, err
 			}
@@ -613,6 +617,23 @@ func (p *exprParser) parseComparison() (exprNode, error) {
 			continue
 		}
 		break
+	}
+	return l, nil
+}
+
+// parseConcat parses Jinja's "~" string-concatenation operator. It binds
+// looser than + and tighter than comparisons.
+func (p *exprParser) parseConcat() (exprNode, error) {
+	l, err := p.parseAdd()
+	if err != nil {
+		return nil, err
+	}
+	for p.acceptOp("~") {
+		r, err := p.parseAdd()
+		if err != nil {
+			return nil, err
+		}
+		l = &binaryExpr{op: "~", l: l, r: r}
 	}
 	return l, nil
 }

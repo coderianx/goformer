@@ -13,6 +13,13 @@ import (
 // WithTopP, WithStream, ...) and ChatTemplateOption values
 // (WithEnableThinking, WithTemplateVariable, ...).
 func (m *CausalLM) Chat(tokenizer *Tokenizer, messages []Message, opts ...ChatOption) (string, error) {
+	return chatWithGenerate(tokenizer, messages, opts, m.generate)
+}
+
+type generateFunc func([]int, *generateParams) ([]int, error)
+
+// chatWithGenerate implements Chat for both CausalLM and Engine.
+func chatWithGenerate(tokenizer *Tokenizer, messages []Message, opts []ChatOption, gen generateFunc) (string, error) {
 	if tokenizer == nil {
 		return "", errors.New("goformer: tokenizer is nil")
 	}
@@ -45,7 +52,7 @@ func (m *CausalLM) Chat(tokenizer *Tokenizer, messages []Message, opts ...ChatOp
 		}
 		return true
 	}
-	if _, err := m.generate(ids, &genOpts); err != nil {
+	if _, err := gen(ids, &genOpts); err != nil {
 		return "", err
 	}
 	if tail := dec.flush(); tail != "" {

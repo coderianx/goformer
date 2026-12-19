@@ -376,3 +376,114 @@ func (m *gemmaModel) logitsCPU(st *runState, out []float32) {
 		}
 	}
 }
+
+func (m *gemmaModel) newPagedCache(pageSize, numBlocks, maxBatch int) (pagedKVCache, error) {
+	return newCPUPagedCache(pageSize, numBlocks, maxBatch, m.maxPos, m.hidden, m.inter, m.qDim, m.kvDim, len(m.layers))
+}
+
+func (m *gemmaModel) pagedPrefillChunk() int { return cpuPrefillChunk }
+
+func (m *gemmaModel) forwardPaged(cache pagedKVCache, tokens, positions []int, pageTables [][]int32, logitItems []int, logitDst [][]float32, longRope []bool) error {
+	pc, ok := cache.(*cpuPagedCache)
+	if !ok {
+		return fmt.Errorf("goformer: invalid paged KV cache type %T for CPU Gemma model", cache)
+	}
+	C := len(tokens)
+	if C == 0 {
+		return nil
+	}
+	if C > pc.maxBatch || len(positions) != C || len(pageTables) != C {
+		return fmt.Errorf("goformer: invalid paged batch (tokens=%d positions=%d tables=%d maxBatch=%d)", C, len(positions), len(pageTables), pc.maxBatch)
+	}
+	for i := 0; i < C; i++ {
+		if tokens[i] < 0 || tokens[i] >= m.vocab {
+			return fmt.Errorf("goformer: token id %d out of range", tokens[i])
+		}
+		if positions[i] < 0 || positions[i] >= m.maxPos {
+			return fmt.Errorf("goformer: position %d out of range", positions[i])
+		}
+	}
+	hC := m.hidden * C
+	qC := m.qDim * C
+	kvC := m.kvDim * C
+	interC := m.inter * C
+	for ti := 0; ti < C; ti++ {
+		m.embed.copyRowTo(tokens[ti], pc.x[ti*m.hidden:(ti+1)*m.hidden], m.embedScale)
+	}
+	for li := range m.layers {
+		l := &m.layers[li]
+		inv, ropeScale := m.globalInv, m.globalRopeScale
+		if l.useLocalRope {
+			inv, ropeScale = m.localInv, m.localRopeScale
+		}
+		copy(pc.residual[:hC], pc.x[:hC])
+		rmsNormRows(pc.x[:hC], l.inputNorm, pc.xn[:hC], C, m.hidden, m.normEps, m.normAddOne)
+		matmulCPU(l.qW, pc.xn[:hC], nil, pc.q[:qC], m.qDim, m.hidden, C)
+		if m.isGemma3 {
+			rmsNormHeadsRows(pc.q[:qC], l.qNorm, m.numHeads, m.headDim, C, m.normEps, m.normAddOne)
+		}
+		matmulCPU(l.kW, pc.xn[:hC], nil, pc.kTmp[:kvC], m.kvDim, m.hidden, C)
+		if m.isGemma3 {
+			rmsNormHeadsRows(pc.kTmp[:kvC], l.kNorm, m.numKV, m.headDim, C, m.normEps, m.normAddOne)
+		}
+		matmulCPU(l.vW, pc.xn[:hC], nil, pc.vTmp[:kvC], m.kvDim, m.hidden, C)
+		for item := 0; item < C; item++ {
+			applyRoPEHeads(pc.q[item*m.qDim:(item+1)*m.qDim], m.numHeads, m.headDim, m.ropeDim, positions[item], inv, ropeScale)
+			applyRoPEHeads(pc.kTmp[item*m.kvDim:(item+1)*m.kvDim], m.numKV, m.headDim, m.ropeDim, positions[item], inv, ropeScale)
+		}
+		for item := 0; item < C; item++ {
+			if err := cpuPagedAppendKV(pc, li, pageTables[item], positions[item], pc.kTmp[item*m.kvDim:(item+1)*m.kvDim], pc.vTmp[item*m.kvDim:(item+1)*m.kvDim]); err != nil {
+				return err
+			}
+		}
+		window := 0
+		if l.isSliding {
+			window = l.window
+		}
+		if err := cpuPagedAttention(pc.q[:qC], pc.attn[:qC], pc, li, pageTables, positions, C, m.numHeads, m.numKV, m.headDim, m.qDim, window, m.attnScale, m.attnSoftcap, pc.scores); err != nil {
+			return err
+		}
+		matmulCPU(l.oW, pc.attn[:qC], nil, pc.tmp[:hC], m.hidden, m.qDim, C)
+		rmsNormRows(pc.tmp[:hC], l.postAttnNorm, pc.tmp[:hC], C, m.hidden, m.normEps, m.normAddOne)
+		copy(pc.x[:hC], pc.residual[:hC])
+		addInPlace(pc.x[:hC], pc.tmp[:hC])
+
+		copy(pc.residual[:hC], pc.x[:hC])
+		rmsNormRows(pc.x[:hC], l.preFFNorm, pc.xn[:hC], C, m.hidden, m.normEps, m.normAddOne)
+		matmulCPU(l.gateW, pc.xn[:hC], nil, pc.gate[:interC], m.inter, m.hidden, C)
+		matmulCPU(l.upW, pc.xn[:hC], nil, pc.up[:interC], m.inter, m.hidden, C)
+		applyActivation(pc.gate[:interC], m.act)
+		mulInPlace(pc.gate[:interC], pc.gate[:interC], pc.up[:interC])
+		matmulCPU(l.downW, pc.gate[:interC], nil, pc.tmp[:hC], m.hidden, m.inter, C)
+		rmsNormRows(pc.tmp[:hC], l.postFFNorm, pc.tmp[:hC], C, m.hidden, m.normEps, m.normAddOne)
+		copy(pc.x[:hC], pc.residual[:hC])
+		addInPlace(pc.x[:hC], pc.tmp[:hC])
+	}
+	rmsNormRows(pc.x[:hC], m.norm, pc.x[:hC], C, m.hidden, m.normEps, m.normAddOne)
+	if len(logitItems) != len(logitDst) {
+		return fmt.Errorf("goformer: logitItems (%d) and logit destinations (%d) length mismatch", len(logitItems), len(logitDst))
+	}
+	for k, dst := range logitDst {
+		item := logitItems[k]
+		if item < 0 || item >= C {
+			return fmt.Errorf("goformer: logit item %d out of batch range [0,%d)", item, C)
+		}
+		if len(dst) < m.vocab {
+			return fmt.Errorf("goformer: logits destination has %d elements, need %d", len(dst), m.vocab)
+		}
+		target := dst[:m.vocab]
+		hidden := pc.x[item*m.hidden : (item+1)*m.hidden]
+		if m.lmHead != nil {
+			m.lmHead.matvec(hidden, target)
+		} else {
+			m.embed.matvec(hidden, target)
+		}
+		if m.finalSoftcap > 0 {
+			cap := m.finalSoftcap
+			for i := range target {
+				target[i] = cap * float32(math.Tanh(float64(target[i]/cap)))
+			}
+		}
+	}
+	return nil
+}

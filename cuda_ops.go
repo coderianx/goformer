@@ -468,6 +468,13 @@ func (s *cudaRunState) addInplace(a, b uintptr, n int) error {
 	return s.elementwise("k_add_inplace", n, a, b, n)
 }
 
+func (s *cudaRunState) addScaledInplace(a, b uintptr, alpha float32, n int) error {
+	if alpha == 1 {
+		return s.addInplace(a, b, n)
+	}
+	return s.elementwise("k_add_scaled_inplace", n, a, b, alpha, n)
+}
+
 func (s *cudaRunState) add(a, b, out uintptr, n int) error {
 	return s.elementwise("k_add", n, a, b, out, n)
 }

@@ -23,6 +23,7 @@ model, err = goformer.AutoModelForCausalLM.FromPretrained("Qwen/Qwen2.5-0.5B-Ins
 - [Supported Models](#supported-models)
 - [Verified Models and Performance](#verified-models-and-performance)
 - [Generation Options](#generation-options)
+- [Continuous Batching Engine (Paged KV Cache)](#continuous-batching-engine-paged-kv-cache)
 - [Loading Options](#loading-options)
 - [API Summary](#api-summary)
 - [Runtime and Architecture Notes](#runtime-and-architecture-notes)
@@ -35,10 +36,10 @@ model, err = goformer.AutoModelForCausalLM.FromPretrained("Qwen/Qwen2.5-0.5B-Ins
 ## Features
 
 - **Pure Go, no CGO**: builds with a single `go build`; no Python, PyTorch, CUDA toolkit or C compiler required. CPU inference works everywhere; CUDA is loaded dynamically at runtime through the NVIDIA driver.
-- **Transformers-style API**: `AutoTokenizer.FromPretrained`, `AutoModelForCausalLM.FromPretrained`, `ApplyChatTemplate`, `Generate`, `Decode`.
+- **Transformers-style API**: `AutoTokenizer.FromPretrained`, `AutoModelForCausalLM.FromPretrained`, `ApplyChatTemplate`, `Generate`, `Decode`, plus an optional `Engine` for continuous batching over a paged KV cache.
 - **CPU or GPU, your choice**: `WithDevice("cpu" | "cuda" | "cuda:N" | "auto")`. The same model code runs on both backends; CPU is the default.
 - **Hugging Face Hub integration**: automatic download by model ID, caching, reuse, sharded (`model.safetensors.index.json`) and single-file `safetensors` support, GGUF files via `WithGGUFFile` (or a direct local `.gguf` path), and resumable downloads using HTTP Range.
-- **Quantized weights and GGUF loading**: read GGUF v2/v3 files directly with memory-mapped weights. Supported quant formats: **Q4_0, Q4_1, Q5_0, Q5_1, Q8_0** (32-element blocks) and **Q4_K, Q5_K, Q6_K** (256-element super-blocks), plus F32/F16/BF16. This covers common **Q4_K_M, Q5_K_M, Q6_K and Q8_0** GGUF files from Qwen, Llama, Mistral, Gemma, Phi-3/3.5/Phi-4-mini/Phi-4 and their quantized derivatives. Quantized weights stay compressed in RAM and VRAM; CPU and CUDA linear/embedding kernels dequantize on the fly.
+- **Quantized weights and GGUF loading**: read GGUF v2/v3 files directly with memory-mapped weights. Supported quant formats: **Q4_0, Q4_1, Q5_0, Q5_1, Q8_0** (32-element blocks) and **Q4_K, Q5_K, Q6_K** (256-element super-blocks), plus F32/F16/BF16. This covers common **Q4_K_M, Q5_K_M, Q6_K and Q8_0** GGUF files from Qwen, Llama, Mistral, Gemma, Phi-3/3.5/Phi-4-mini/Phi-4, OLMo 2, Granite 3.x, SmolLM3 and their quantized derivatives. Quantized weights stay compressed in RAM and VRAM; CPU and CUDA linear/embedding kernels dequantize on the fly.
 - **Supported architectures**:
   - Qwen2 / Qwen2.5 (`Qwen2ForCausalLM`)
   - Llama 3.x / 3.2 (`LlamaForCausalLM`; `llama3`, `linear` and `yarn` RoPE scaling)
@@ -47,12 +48,16 @@ model, err = goformer.AutoModelForCausalLM.FromPretrained("Qwen/Qwen2.5-0.5B-Ins
   - Gemma 3 (`Gemma3ForCausalLM`, and the language-model part of `Gemma3ForConditionalGeneration` for 4B+ multimodal checkpoints)
   - Mistral / Ministral (`MistralForCausalLM`; sliding-window attention and GQA)
   - Phi-3 / Phi-3.5 / Phi-4-mini / Phi-4 (`Phi3ForCausalLM`; fused QKV and gate/up projections, sliding-window attention, partial rotary embeddings and LongRoPE short/long context switching with automatic KV-cache rebuild)
+  - OLMo 2 (`Olmo2ForCausalLM`; full-width Q/K RMSNorm, post-attention and post-FFN RMSNorm, no pre-norm)
+  - Granite 3.x (`GraniteForCausalLM`; embedding, attention, residual and logits multipliers)
+  - SmolLM3 (`SmolLM3ForCausalLM`; per-layer RoPE / NoPE selection via `no_rope_layers`)
 - **Batched prefill**: prompt tokens are processed in chunks on both backends. The CPU chunked path reuses every weight row across tokens; the CUDA path uses tiled bf16 GEMM kernels (up to 16 tokens per chunk).
-- **Fast tokenizer**: `tokenizer.json` (BPE) support; byte-level (Qwen/Llama/Gemma/Phi-4/Phi-4-mini/Ministral), SentencePiece-style `Metaspace` with byte fallback and `Strip` decoding (Mistral/Phi-3/Phi-3.5), `Split` with `invert`/`Removed`, lookahead patterns through a pure-Go backtracking regex fallback, `Digits`, added/special tokens, BOS/EOS post-processors. For GGUF files without a sibling `tokenizer.json`, the tokenizer can be reconstructed from GGUF metadata (vocabulary, merges, token scores, token types, BOS/EOS, chat template) for GPT-2-style and SentencePiece-style BPE checkpoints.
-- **Jinja chat template engine**: dependency-free subset that matches the Qwen2.5, Qwen3, Llama 3.2, Gemma 2, Gemma 3, Mistral v0.3, Ministral, Phi-3, Phi-3.5, Phi-4 and Phi-4-mini templates, including `selectattr`/`rejectattr`, loop filters and `equalto` tests.
+- **Continuous batching with paged KV cache**: `model.NewEngine(...)` (or `goformer.NewEngine(model, ...)`) schedules concurrent requests on one scheduler goroutine. Prompt prefill chunks and single-token decode steps are batched together across active sequences; each sequence has a block table backed by an on-demand physical page allocator, so finished sequences return pages to the shared pool immediately. Works on CPU and CUDA (including quantized GGUF weights) with clear `KV cache exhausted` errors and LongRoPE boundary rebuilds.
+- **Fast tokenizer**: `tokenizer.json` (BPE) support; byte-level (Qwen/Llama/Gemma/Phi-4/Phi-4-mini/Ministral/OLMo 2/Granite/SmolLM3), SentencePiece-style `Metaspace` with byte fallback and `Strip` decoding (Mistral/Phi-3/Phi-3.5), `Split` with `invert`/`Removed`, lookahead patterns through a pure-Go backtracking regex fallback, `Digits`, added/special tokens, BOS/EOS post-processors. For GGUF files without a sibling `tokenizer.json`, the tokenizer can be reconstructed from GGUF metadata (vocabulary, merges, token scores, token types, BOS/EOS, chat template) for GPT-2-style and SentencePiece-style BPE checkpoints, including the OLMo 2 (`dbrx`), Granite (`refact`) and SmolLM3 (`smaug-bpe`) pre-tokenizer presets.
+- **Jinja chat template engine**: dependency-free subset that matches the Qwen2.5, Qwen3, Llama 3.2, Gemma 2, Gemma 3, Mistral v0.3, Ministral, Phi-3, Phi-3.5, Phi-4, Phi-4-mini, OLMo 2, Granite and SmolLM3 templates, including `selectattr`/`rejectattr`, loop filters, `equalto` tests, `~` string concatenation, transparent `{% generation %}` markers and undefined-value handling.
 - **Generation options**: `max_new_tokens`, `temperature`, `top_p`, `top_k`, `repetition_penalty`, `do_sample`, `seed`, token callbacks and streaming text output.
 - **Memory friendly**: CPU weights are `mmap`-ed from disk without copying; quantized GGUF weights are consumed directly in their compressed block format on CPU and CUDA; the KV cache grows on demand on both backends.
-- **Concurrency-safe**: multiple `Generate`/`Chat` calls can run concurrently on the same model, on CPU or GPU (each call gets its own KV cache and CUDA stream).
+- **Concurrency-safe**: multiple `Generate`/`Chat` calls can run concurrently on the same model, on CPU or GPU (each call gets its own KV cache and CUDA stream), or share one batched `Engine` with a paged KV cache.
 
 ## Installation
 
@@ -174,7 +179,7 @@ answer, err := model.Chat(tokenizer, []goformer.Message{
 }, goformer.WithMaxNewTokens(64), goformer.WithDoSample(false))
 ```
 
-The model configuration comes from GGUF metadata; tokenizer metadata reconstruction works for GPT-2-style tokenizers (Qwen2/2.5, Qwen3, Llama 3.x, Phi-4/Phi-4-mini) and SentencePiece-style BPE tokenizers (Mistral/Ministral, Phi-3/Phi-3.5). For Gemma GGUF files, place the original `tokenizer.json` next to the `.gguf` file (or load the tokenizer from the original repository) because Gemma's SentencePiece metadata uses a different whitespace representation. `GOFORMER_TEST_MODEL=/path/to/file.gguf go test -run TestIntegrationRealModel -v` runs the real-model integration test against a local GGUF file.
+The model configuration comes from GGUF metadata; tokenizer metadata reconstruction works for GPT-2-style tokenizers (Qwen2/2.5, Qwen3, Llama 3.x, Phi-4/Phi-4-mini, OLMo 2, Granite, SmolLM3) and SentencePiece-style BPE tokenizers (Mistral/Ministral, Phi-3/Phi-3.5). For Gemma GGUF files, place the original `tokenizer.json` next to the `.gguf` file (or load the tokenizer from the original repository) because Gemma's SentencePiece metadata uses a different whitespace representation. `GOFORMER_TEST_MODEL=/path/to/file.gguf go test -run TestIntegrationRealModel -v` runs the real-model integration test against a local GGUF file.
 
 ## Devices: CPU and CUDA GPU
 
@@ -224,6 +229,9 @@ for _, d := range goformer.AvailableDevices() {
 | Gemma 3 | `Gemma3ForCausalLM`, `Gemma3ForConditionalGeneration` | `google/gemma-3-1b-it`, `google/gemma-3-4b-it`, `unsloth/gemma-3-4b-it` |
 | Mistral / Ministral | `MistralForCausalLM` | `mistralai/Mistral-7B-Instruct-v0.3`, `mistralai/Ministral-8B-Instruct-2410` |
 | Phi-3 / Phi-3.5 / Phi-4-mini / Phi-4 | `Phi3ForCausalLM` | `microsoft/Phi-3-mini-4k-instruct`, `microsoft/Phi-3.5-mini-instruct`, `microsoft/Phi-4-mini-instruct`, `microsoft/Phi-4` |
+| OLMo 2 | `Olmo2ForCausalLM` | `allenai/OLMo-2-0425-1B-Instruct`, `allenai/OLMo-2-1124-7B-Instruct` |
+| Granite 3.x | `GraniteForCausalLM` | `ibm-granite/granite-3.1-2b-instruct`, `ibm-granite/granite-3.1-8b-instruct` |
+| SmolLM3 | `SmolLM3ForCausalLM` | `HuggingFaceTB/SmolLM3-3B` |
 
 All supported families run on both the CPU and CUDA backends.
 
@@ -232,10 +240,13 @@ Notes:
 - Gated repositories such as `meta-llama/*` and `google/gemma*` require accepting the license on Hugging Face and using the `HF_TOKEN` environment variable or the `goformer.WithToken("hf_...")` option. Open mirrors of the same models (for example `unsloth/*`) work without a token.
 - Gemma 3 4B+ checkpoints are multimodal, but Goformer loads only the language-model part; image input is not supported.
 - Phi-3.5 and Phi-4-mini use LongRoPE. Within the original context length (`original_max_position_embeddings`, 4096) the short factors are used; when generation crosses that length, Goformer rebuilds the KV cache once with the long-context factors (matching `Phi3ForCausalLM` in `transformers`).
+- OLMo 2 has no input/pre-FF RMSNorm: attention and MLP read the residual stream directly, Q/K RMSNorm covers the full projection width, and post-attention/post-FFN RMSNorm is applied to sublayer outputs before the residual add.
+- Granite 3.x applies `embedding_multiplier` to embeddings, `attention_multiplier` as the attention score scale, `residual_multiplier` to both sublayer outputs before residual adds, and divides logits by `logits_scaling` (read from `config.json` or `granite.*` GGUF metadata keys `granite.embedding_scale`, `granite.attention.scale`, `granite.residual_scale`, `granite.logit_scale`).
+- SmolLM3 applies RoPE only on layers selected by `no_rope_layers` (`1` = RoPE, `0` = NoPE; default is NoPE every 4th layer); GGUF `smollm3` uses the same default pattern.
 - Mistral and Phi-3/Phi-4 checkpoints set `sliding_window`; attention is windowed on every layer when configured (Mistral and Phi-3 default to enabling it, and an explicit `use_sliding_window: false` disables it).
 - **Weights**: `safetensors` (`F32`, `F16`, `BF16`) and **GGUF** (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`) are supported. Legacy `.bin`, GGUF formats outside this list (for example Q2_K, Q3_K, IQ*, TQ*, MXFP4) and AWQ/GPTQ/MLX quantized formats are not supported. Goformer loads existing GGUF files; it does not quantize or write GGUF files itself.
-- **GGUF configs**: model hyperparameters (`block_count`, `embedding_length`, context length, GQA heads, RoPE settings, LongRoPE factor tensors, Norm epsilon, softcaps, sliding window, tied output detection) are read from GGUF metadata. Llama/Mistral Q/K permutation, Phi-3 fused `attn_qkv`/`ffn_up` weights and Gemma's pre-added norm weights are handled when mapping GGUF tensors to the model.
-- **Tokenizers**: "fast" tokenizers with a `tokenizer.json` are supported. GGUF metadata tokenizer reconstruction covers GPT-2-style tokenizers (Qwen2/2.5, Qwen3, Llama 3.x, Phi-4/Phi-4-mini) and SentencePiece-style BPE (Mistral/Ministral, Phi-3/Phi-3.5); Gemma GGUF files need the original `tokenizer.json` alongside the `.gguf`. Legacy slow tokenizers that only ship `tokenizer.model` / `vocab.json` are not supported.
+- **GGUF configs**: model hyperparameters (`block_count`, `embedding_length`, context length, GQA heads, RoPE settings, LongRoPE factor tensors, Norm epsilon, softcaps, sliding window, Granite multipliers/logit scale, tied output detection) are read from GGUF metadata. Llama/Mistral/Granite/SmolLM3 Q/K row un-permutation, Phi-3 fused `attn_qkv`/`ffn_up` weights, Gemma's pre-added norm weights, and OLMo 2 post-attention/post-FFN plus full-width Q/K norms are handled when mapping GGUF tensors to the model.
+- **Tokenizers**: "fast" tokenizers with a `tokenizer.json` are supported. GGUF metadata tokenizer reconstruction covers GPT-2-style tokenizers (Qwen2/2.5, Qwen3, Llama 3.x, Phi-4/Phi-4-mini, OLMo 2, Granite, SmolLM3) and SentencePiece-style BPE (Mistral/Ministral, Phi-3/Phi-3.5); Gemma GGUF files need the original `tokenizer.json` alongside the `.gguf`. Legacy slow tokenizers that only ship `tokenizer.model` / `vocab.json` are not supported.
 - Fine-tunes that use the same architecture (for example Qwen2.5-Coder/Math, Llama/Gemma derivatives) work without any extra code as long as their configs are compatible.
 
 ## Verified Models and Performance
@@ -254,7 +265,9 @@ The following models were verified against Python `transformers` (PyTorch, float
 | `microsoft/Phi-4-mini-instruct` | ~5.3e-5 / ~3.7e-5 | exact (12 tokens) |
 | `HuggingFaceTB/SmolLM2-135M-Instruct` | Hub download, tokenizer parity, chat and cache reload verified | — |
 
-In addition, the tokenizer was compared against 9 real tokenizers through Python `tokenizers` (Mistral 7B v0.3, Ministral 8B, Phi-3-mini, Phi-3.5-mini, Phi-4, Phi-4-mini, Qwen2.5, Llama 3.2 and Gemma 3) on 175 mixed English/Turkish/Unicode/whitespace strings: zero encode/decode differences, including streaming decode. Their chat templates were compared against `transformers` rendering and tokenization. Synthetic Mistral and Phi-3 models (fused weights, partial rotary, sliding window and the LongRoPE short/long switch) match PyTorch float32 logits to ~2e-7 on CPU and CUDA. Synthetic tests also verify that GPU logits match CPU logits within ~1e-6 for all seven architecture families.
+OLMo 2, Granite 3.1 and SmolLM3 were verified against PyTorch `transformers` 5.24 using synthetic safetensors checkpoints (float32): last-token logits match to maximum absolute difference ~5e-7 (OLMo 2), ~1e-7 (Granite) and ~5e-7 (SmolLM3), with identical argmax and CPU/CUDA parity. Their `tokenizer.json` tokenizers match Python `tokenizers` 0.23.3 on mixed English/Unicode/digit/whitespace/special-token strings with zero encode differences, and their rendered chat templates (including Granite's date/system header and SmolLM3's thinking-mode header) match `transformers` byte-for-byte. GGUF metadata tokenizers reconstructed from the real `OLMo-2-0425-1B-Instruct` Q4_K_M (`dbrx`), `granite-3.1-2b-instruct` Q4_K_M (`refact`) and `SmolLM3-3B` Q4_K_M (`smaug-bpe`) files match the original `tokenizer.json` tokenizers with zero encode/decode mismatches, and their embedded GGUF chat templates render successfully.
+
+In addition, the tokenizer was compared against 9 real tokenizers through Python `tokenizers` (Mistral 7B v0.3, Ministral 8B, Phi-3-mini, Phi-3.5-mini, Phi-4, Phi-4-mini, Qwen2.5, Llama 3.2 and Gemma 3) on 175 mixed English/Turkish/Unicode/whitespace strings: zero encode/decode differences, including streaming decode. Their chat templates were compared against `transformers` rendering and tokenization. Synthetic Mistral and Phi-3 models (fused weights, partial rotary, sliding window and the LongRoPE short/long switch) match PyTorch float32 logits to ~2e-7 on CPU and CUDA. Synthetic tests also verify that GPU logits match CPU logits within ~1e-6 for all supported architecture families.
 
 ### Quantized GGUF verification
 
@@ -271,8 +284,11 @@ Real quantized GGUF checkpoints were loaded on CPU and CUDA and compared against
 | `unsloth/gemma-3-1b-it-GGUF` `q4_k_m` | Q4_K, Q5_0, Q6_K, Q8_0 | CPU vs CUDA ~7.4e-5 | identical CPU/CUDA |
 | `unsloth/Phi-4-mini-instruct-GGUF` `q4_k_m` | Q4_K, Q5_K, Q6_K | CPU vs CUDA ~6.5e-5 | identical CPU/CUDA |
 | `bartowski/Mistral-7B-Instruct-v0.3-GGUF` `q4_k_m` | Q4_K, Q6_K | CPU vs CUDA ~3.1e-5 | identical CPU/CUDA |
+| `allenai/OLMo-2-0425-1B-Instruct-GGUF` `q4_k_m` | Q4_K, Q6_K | CPU vs PyTorch ~2.2e-5; CUDA vs PyTorch ~1.0e-5; CPU vs CUDA ~2.3e-5 | exact vs PyTorch (8 tokens) |
+| `bartowski/granite-3.1-2b-instruct-GGUF` `q4_k_m` | Q4_K, Q6_K | CPU vs PyTorch ~3.9e-5; CUDA vs PyTorch ~1.3e-5; CPU vs CUDA ~3.7e-5 | exact vs PyTorch (8 tokens) |
+| `unsloth/SmolLM3-3B-GGUF` `q4_k_m` | Q4_K, Q6_K | CPU vs PyTorch ~4.7e-5; CUDA vs PyTorch ~3.1e-5; CPU vs CUDA ~3.4e-5 | exact vs PyTorch (8 tokens) |
 
-GGUF tokenizers reconstructed from metadata were checked against the original `tokenizer.json` tokenizers for Qwen2.5, Qwen3, Llama 3.2, Phi-4-mini, Mistral 7B v0.3 and Phi-3.5-mini on mixed text (zero encode/decode mismatches); Phi-3.5 and Phi-4-mini chat-template tokenization also matched exactly. Chat templates embedded in each GGUF are used as-is (for example Mistral 7B v0.3's GGUF carries a different, shorter template than the current Hub tokenizer_config).
+GGUF tokenizers reconstructed from metadata were checked against the original `tokenizer.json` tokenizers for Qwen2.5, Qwen3, Llama 3.2, Phi-4-mini, Mistral 7B v0.3, Phi-3.5-mini, OLMo 2 1B, Granite 3.1 2B and SmolLM3 3B on mixed text (zero encode/decode mismatches); Phi-3.5/Phi-4-mini chat-template tokenization also matched exactly. Chat templates embedded in each GGUF are used as-is (for example Mistral 7B v0.3's GGUF carries a different, shorter template than the current Hub tokenizer_config). On the three new-family GGUF checkpoints, the continuous-batching `Engine` matched `CausalLM.Generate` on CPU and CUDA, GPU `GenerateBatch` matched serial generation, and Engine streaming `Chat` matched non-streaming `Chat`.
 
 Measured on this development machine (Intel i7-13650HX, 20 threads; NVIDIA RTX 4060 Laptop GPU 8 GB, compute capability 8.9):
 
@@ -316,6 +332,50 @@ Decode figures are measured from short-prompt greedy generation after a warmup c
 | `WithStream(func(text string) bool)` | none | Called with decoded text pieces inside `Chat`; returning `false` stops generation. |
 
 `Generate` returns the input tokens followed by the newly generated tokens (including EOS), matching `transformers`. Defaults are read from `generation_config.json` at load time; options you pass explicitly override those defaults.
+
+## Continuous Batching Engine (Paged KV Cache)
+
+`CausalLM.Generate`/`Chat` are simple per-call APIs. For serving many prompts concurrently, create an `Engine` that owns a paged KV cache and schedules requests continuously:
+
+```go
+model, err := goformer.AutoModelForCausalLM.FromPretrained(modelID) // CPU or WithDevice("cuda")
+if err != nil {
+	log.Fatal(err)
+}
+defer model.Close()
+
+engine, err := model.NewEngine(
+	goformer.WithMaxBatchSize(8),   // concurrent sequences (CUDA: up to 16)
+	goformer.WithKVPageSize(16),    // token positions per physical KV page
+	goformer.WithMaxKVBlocks(256),  // total physical pages shared by all requests
+)
+if err != nil {
+	log.Fatal(err)
+}
+defer engine.Close()
+
+// One request:
+out, err := engine.Generate(promptIDs, goformer.WithMaxNewTokens(128))
+
+// Several prompts batched together, results in input order:
+batch, err := engine.GenerateBatch([][]int{prompt1, prompt2}, goformer.WithMaxNewTokens(128))
+
+// Chat with streaming uses the same scheduler and options as CausalLM.Chat:
+answer, err := engine.Chat(tokenizer, messages,
+	goformer.WithMaxNewTokens(128),
+	goformer.WithStream(func(text string) bool { fmt.Print(text); return true }),
+)
+```
+
+Multiple goroutines may call `Generate`, `Chat` and `GenerateBatch` on the same `Engine` concurrently. A single scheduler goroutine drains the request queue, admits sequences while batch slots and KV pages are available, prefills prompts in chunks, and then batches decode steps across all active sequences. Sequence state is stored in a block table (`[]int32` of physical page indices) per request; pages are allocated on demand as a sequence grows and returned to the shared pool as soon as it finishes, so memory is reused by later requests.
+
+- `engine.Stats()` returns an `EngineStats` value with `MaxBatch`, `PageSize`, `MaxKVBlocks`, `FreeKVBlocks`, `ActiveRequests` and `PendingRequests`.
+- If a prompt cannot fit in the page pool (or no other active sequences exist to free pages), or a growing sequence needs another page when none are free, the request fails with an error containing `KV cache exhausted` and its pages are released. Increase `WithMaxKVBlocks` (or use a larger `WithKVPageSize`) to raise capacity.
+- LongRoPE models (Phi-3.5/Phi-4-mini) rebuild only the crossing sequence's paged KV cache at the `original_max_position_embeddings` boundary; other sequences in the same batch may stay on short-context RoPE frequencies, because RoPE cos/sin tables are prepared per batch item.
+- Generation options, EOS/max-token handling, repetition penalty, `WithOnToken`, `WithStream` and `Chat` template behavior match `CausalLM.Generate`/`Chat`. `GenerateBatch` returns results in input order and returns an error if any request fails (after waiting for the other requests to finish).
+- `WithOnToken`/`WithStream` callbacks run on the Engine's scheduler goroutine and must not call back into the Engine (`Generate`, `Chat`, `GenerateBatch`, `Close`); doing so would deadlock. They may call other goroutines or signal channels and return immediately; `Stats()` only reads atomic counters and is safe.
+- The CUDA Engine processes up to 16 tokens per forward step (`WithMaxBatchSize` on CUDA is limited to 16; prompts longer than the prefill chunk are processed in multiple paged prefill chunks). CPU supports larger batches (subject to the KV page pool size and memory).
+- Call `engine.Close()` before `model.Close()`. Closing the Engine fails outstanding requests with `goformer: engine is closed` and frees its device/host KV cache.
 
 ## Loading Options
 
@@ -379,26 +439,44 @@ defer model.Close()
 
 `CausalLM` is safe for concurrent use: every `Generate`/`Chat` call allocates its own KV cache, scratch buffers and (on CUDA) its own stream. Do not call `Close` concurrently with generation.
 
+### Continuous Batching Engine
+
+```go
+engine, err := model.NewEngine(opts...) // or goformer.NewEngine(model, opts...)
+defer engine.Close()
+```
+
+- `Generate(inputIDs []int, opts ...GenerateOption) ([]int, error)`
+- `GenerateBatch(inputs [][]int, opts ...GenerateOption) ([][]int, error)` — returns one output per input in order, sharing the same options; returns an error if any request fails.
+- `Chat(tokenizer *Tokenizer, messages []Message, opts ...ChatOption) (string, error)`
+- `Stats() EngineStats` — `EngineStats{MaxBatch, PageSize, MaxKVBlocks, FreeKVBlocks, ActiveRequests, PendingRequests}`
+- `Close() error` — stops the scheduler and releases the paged KV cache (close before `model.Close()`).
+- Engine options: `WithMaxBatchSize(n)`, `WithKVPageSize(n)`, `WithMaxKVBlocks(n)`; defaults are `4` concurrent sequences, `16` tokens per page and `128` total pages.
+
+`Engine` supports the same dense and Gemma families as `CausalLM`, on CPU and CUDA, including quantized GGUF weights.
+
 ## Runtime and Architecture Notes
 
 - Every model has a shared front end (config parsing, weight validation, architecture registry) and a device backend selected at load time. CPU and CUDA backends implement the same internal `causalModel` interface, so generation, sampling, chat templates and the public API are device-independent.
 - **CPU backend**: `mmap`-ed weights in bf16/f16/f32 or quantized GGUF blocks; AVX2+FMA bf16 dot products on amd64; direct blockwise quantized dot products (no full-row dequantization in the decode path) and tiled batched prefill that reuses weight rows across up to 8 tokens; pure Go fallback on other platforms.
-- **CUDA backend**: non-quantized weights uploaded to VRAM as bf16; quantized GGUF weights uploaded in compressed block form and dequantized on the fly by fused linear/embedding kernels; f32 activations and KV cache; dynamically loaded driver API via `purego`; custom PTX kernels for GEMV, tiled shared-memory GEMM, quantized GEMV/GEMM, RMSNorm, RoPE, GQA causal attention with sliding window/online softmax, SiLU/GELU and elementwise ops.
+- **CUDA backend**: non-quantized weights uploaded to VRAM as bf16; quantized GGUF weights uploaded in compressed block form and dequantized on the fly by fused linear/embedding kernels; f32 activations and KV cache; dynamically loaded driver API via `purego`; custom PTX kernels for GEMV, tiled shared-memory GEMM, quantized GEMV/GEMM, RMSNorm, RoPE, GQA causal attention with sliding window/online softmax, paged KV append/attention/gather (continuous batching), SiLU/GELU and elementwise ops.
+- **Engine and paged KV cache**: `engine.go` implements the request queue, page allocator, block tables and continuous-batching scheduler; `paged_kv.go` implements CPU paged forward passes for dense and Gemma models; `cuda_paged.go` implements the CUDA paged cache, per-item RoPE tables and paged forward pass. Physical pages are shared across all requests and reused immediately after completion. The scheduler batches prompt prefill chunks with decode tokens from other sequences in one forward call (`tokens`, `positions` and page tables are indexed per token).
 - **GGUF loader**: `gguf.go` parses GGUF v2/v3 headers, metadata and tensor infos with `mmap`-backed tensor views; `quant.go` implements the GGML block layouts and dequantization; `gguf_model.go` derives `modelConfig`, canonicalizes tensor names (including Llama/Mistral QK un-permutation, Phi-3 fused projections and Gemma norm offsets), and maps GGUF metadata tokenizers/chat templates in `gguf_tokenizer.go`.
 - Quantized GGUF weights stay compressed in RAM and VRAM; only small per-row/per-block dequantized values are produced on the fly during computation. F32/F16/BF16 safetensors and GGUF tensors can be mixed in the same model (for example F32 norms alongside Q4_K weights).
-- **Dense families share one implementation**: Phi-3/Phi-3.5/Phi-4-mini/Phi-4 fuse `qkv_proj` and `gate_up_proj`; the loader exposes zero-copy row views as separate Q/K/V and gate/up tensors, so the same forward path serves all dense models.
+- **Dense families share one implementation**: Phi-3/Phi-3.5/Phi-4-mini/Phi-4 fuse `qkv_proj` and `gate_up_proj`; the loader exposes zero-copy row views as separate Q/K/V and gate/up tensors, so the same forward path serves all dense models. OLMo 2 branches to full-width Q/K RMSNorm plus post-attention/post-FFN norms; Granite applies embedding/attention/residual/logits multipliers; SmolLM3 skips RoPE on layers marked NoPE.
 - **LongRoPE**: models with `longrope` rope scaling keep short and long inverse-frequency tables. Prompt prefill and generation select the table from the sequence length; `Generate` rebuilds the KV cache once when the sequence grows past `original_max_position_embeddings`.
 - Prompt tokens are pre-filled in chunks (CPU: 8 tokens, CUDA: 16 tokens); generated tokens are decoded one at a time with the KV cache.
-- The KV cache starts small and grows geometrically up to the maximum sequence length needed for the call, on both backends.
+- The per-call KV cache starts small and grows geometrically up to the maximum sequence length needed for the call, on both backends. The `Engine` instead allocates a fixed pool of physical pages up front and allocates them to sequences on demand.
+- The Engine's single scheduler goroutine batches prefill chunks and decode tokens across active sequences; on CUDA, paged attention runs one warp per (query token, head) over the page table and returns logits only for sequences that sampled a token.
 
 ## Limitations
 
 - **CUDA backend**: Linux only in this release, NVIDIA GPUs with compute capability 8.0+ (Ampere or newer), and an installed NVIDIA driver. No CUDA toolkit or cuBLAS is needed. macOS/Metal, Windows CUDA, AMD ROCm and Vulkan are not supported yet.
 - **Quantization formats**: GGUF `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K` (plus F32/F16/BF16) are supported. `Q2_K`, `Q3_K`, IQ*, TQ*, MXFP4, AWQ/GPTQ/MLX and in-place quantization/export are not implemented. CPU quantized decode is scalar Go and slower per token than the AVX2 bf16 path on small models; it mainly trades throughput for a much smaller memory footprint.
 - **CPU inference** is available everywhere but slower than GPU; single-token decode is bound by memory bandwidth.
-- **Batch size 1 per call**: for multiple concurrent requests, run multiple `Generate` calls in parallel (on CUDA each call uses its own stream; the GPU schedules them).
+- **Per-call single sequence vs. Engine batching**: `CausalLM.Generate`/`Chat` process one sequence per call (multiple calls can still run concurrently, each with its own KV cache/stream). Use `Engine` for continuous batching of many sequences over a shared paged KV cache. On CUDA, an Engine batch can contain at most 16 tokens per forward step (`WithMaxBatchSize` up to 16); on CPU there is no fixed small cap beyond the page pool and memory.
 - No tool calling, image/audio input or multimodal inference (Gemma 3 runs its text part only).
-- Chat templates support a commonly used subset of Jinja: `if/elif/else`, `for/else` (including loop filters such as `for x in items if cond`), `loop.*`, `set`, `namespace`, slicing, common filters (`trim`, `length`, `tojson`, `default`, `join`, `selectattr`, `rejectattr`, ...), tests (`defined`, `string`, `iterable`, `mapping`, `none`, `equalto`/`eq`, `ne`, `in`, ...), `strftime_now` and `raise_exception`. Advanced Jinja features outside this subset (macros, imports) are not supported.
+- Chat templates support a commonly used subset of Jinja: `if/elif/else`, `for/else` (including loop filters such as `for x in items if cond`), `loop.*`, `set`, `namespace`, slicing, `~` string concatenation, transparent `{% generation %}`/`{% endgeneration %}` markers, common filters (`trim`, `length`, `tojson`, `default`, `join`, `selectattr`, `rejectattr`, ...), tests (`defined`, `string`, `iterable`, `mapping`, `none`, `equalto`/`eq`, `ne`, `in`, ...), `strftime_now` and `raise_exception`. Advanced Jinja features outside this subset (macros, imports) are not supported.
 - `Chat` works with text-only `Message` values; extra template variables can be passed with `WithTemplateVariable`.
 - Custom Python code requiring `trust_remote_code` is not executed.
 
@@ -409,7 +487,7 @@ go test ./...
 go test -race ./...
 ```
 
-The repository tests require no network access: they cover synthetic tokenizers (Metaspace/byte-fallback/Strip, Split invert+Removed, lookahead patterns, streaming parity), GGUF metadata tokenizers (GPT-2 and SentencePiece score-based BPE), GGUF v2/v3 parsing/config/canonicalization, GGML quantization dequantization against reference golden blocks, end-to-end generation with tiny synthetic safetensors and quantized GGUF models (including mixed Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K weights) on CPU and (when a CUDA GPU is present) CUDA, safetensors parsing, configuration, RoPE/LongRoPE math and boundary switching, sampling, the chat template engine, concurrency, batched prefill parity and the download logic (against a local test server). CUDA tests skip automatically on machines without an NVIDIA GPU.
+The repository tests require no network access: they cover synthetic tokenizers (Metaspace/byte-fallback/Strip, Split invert+Removed, lookahead patterns, streaming parity), GGUF metadata tokenizers (GPT-2 presets including `dbrx`/`refact`/`smaug-bpe` and SentencePiece score-based BPE), GGUF v2/v3 parsing/config/canonicalization for all families, GGML quantization dequantization against reference golden blocks, end-to-end generation with tiny synthetic safetensors and quantized GGUF models (including mixed Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K weights and OLMo 2/Granite/SmolLM3) on CPU and (when a CUDA GPU is present) CUDA, the continuous-batching Engine (CPU/CUDA parity with `Generate`, multi-prompt `GenerateBatch`, concurrent requests, page reuse, KV exhaustion, LongRoPE boundary rebuilds, streaming `Chat`), safetensors parsing, configuration, RoPE/LongRoPE math and boundary switching, sampling, the chat template engine, concurrency, batched prefill parity and the download logic (against a local test server). CUDA tests skip automatically on machines without an NVIDIA GPU.
 
 Smoke test with a real model (CPU by default, or set `GOFORMER_TEST_DEVICE`):
 

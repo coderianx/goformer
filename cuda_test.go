@@ -49,7 +49,7 @@ func maxAbsDiff(a, b []float32) (float64, int) {
 
 func TestCUDASyntheticModels(t *testing.T) {
 	cudaAvailable(t)
-	for _, family := range []string{"qwen2", "llama", "qwen3", "mistral", "phi3", "gemma2", "gemma3cg"} {
+	for _, family := range []string{"qwen2", "llama", "qwen3", "mistral", "phi3", "gemma2", "gemma3cg", "olmo2", "granite", "smollm3"} {
 		t.Run(family, func(t *testing.T) {
 			dir := writeSyntheticModelDir(t, family, "BF16")
 			cpu, err := LoadModel(dir)

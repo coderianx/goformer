@@ -2,6 +2,45 @@
 
 All notable changes to Goformer are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-19
+
+### Added
+
+- **New model families on CPU and CUDA**:
+  - **OLMo 2** (`Olmo2ForCausalLM`, `olmo2`): no input/pre-FF RMSNorm, full-width Q/K RMSNorm (`qDim`/`kvDim` weights), post-attention and post-FFN RMSNorm before residual adds, RoPE, GQA, tied/untied embeddings. GGUF `olmo2` config and `attn_q_norm`/`attn_k_norm`/`post_attention_norm`/`post_ffw_norm` mapping; tokenizer pre-tokenizer preset `dbrx`/`olmo2`.
+  - **Granite 3.x** (`GraniteForCausalLM`, `granite`): `embedding_multiplier`, `attention_multiplier` (direct attention scale), `residual_multiplier` (both sublayers) and `logits_scaling`; JSON config and GGUF `granite.embedding_scale`/`granite.attention.scale`/`granite.residual_scale`/`granite.logit_scale` metadata. GGUF tokenizer preset `refact` uses the legacy ByteLevel GPT-2 pre-tokenizer.
+  - **SmolLM3** (`SmolLM3ForCausalLM`, `smollm3`): per-layer RoPE/NoPE selection from `no_rope_layers` (and the default NoPE every 4th layer for JSON/GGUF configs), GGUF metadata/tensor mapping and tokenizer preset `smaug-bpe` without default BOS.
+  - Synthetic safetensors and GGUF CPU/CUDA parity tests for all three families; synthetic logits match PyTorch `transformers` float32 to ~5e-7. GGUF config/canonicalization tests cover OLMo 2 post-norms, Granite scalar metadata and SmolLM3 NoPE layers.
+- **Continuous-batching Engine with paged KV cache**:
+  - New `Engine` API: `model.NewEngine(opts...)` / package `goformer.NewEngine(model, opts...)`, `Generate`, `GenerateBatch`, `Chat`, `Stats`, `Close`, and options `WithMaxBatchSize`, `WithKVPageSize`, `WithMaxKVBlocks`.
+  - Single scheduler goroutine with mutex-protected request queue and wake channel; admits sequences while batch slots and prompt KV pages fit, prefills prompt/rebuild chunks, and batches decode tokens from active sequences into one forward call.
+  - On-demand physical page allocator shared across sequences; per-sequence `[]int32` block tables; pages reserved for prompts, allocated as sequences grow, and returned immediately on completion/error. Clear `goformer: KV cache exhausted` errors for oversized prompts and exhausted decode growth; `Stats()` reports page usage and active/pending requests.
+  - Paged KV forward paths on both backends for dense (including OLMo 2/Granite/SmolLM3/Gemma 2/3) and CUDA models, with mixed per-token positions/page tables/logit destinations. LongRoPE models track short/long mode per sequence, rebuild only the crossing sequence's paged KV cache when `pos >= original_max_position_embeddings`, and support mixed short/long sequences in the same Engine batch via per-item RoPE cos/sin tables.
+  - CUDA: new kernels `k_append_kv_paged`, `k_attention_paged_dm` (paged GQA causal attention with sliding window/softcap/online softmax), `k_gather_cols` (logits only for sampling items) and `k_add_scaled_inplace`; device-resident paged KV cache with dedicated stream, staging-buffer synchronization and per-item cos/sin tables; quantized GGUF embedding/linear paths work with paged batches (up to 16 tokens per CUDA forward step).
+  - CPU: token-major paged KV cache and paged causal attention/append backed by the shared dense/Gemma forward logic; `pagedModel` interface in `paged_kv.go`; CUDA counterpart in `cuda_paged.go`.
+  - Tests: `Engine` parity with `Generate` across all dense/Gemma families on CPU and CUDA; multi-prompt `GenerateBatch`; concurrent `Generate` callers; streaming/early-stop `Chat`; KV page reuse and exhaustion (CPU and CUDA); multi-chunk paged prefill; LongRoPE boundary rebuild and mixed short/long batching on CPU/CUDA; quantized GGUF Engine parity.
+- **Jinja and tokenizer additions**:
+  - Jinja `~` string concatenation operator in expressions, transparent `{% generation %}`/`{% endgeneration %}` markers, and undefined membership tests (`x in undefined` evaluates false) needed by Granite and SmolLM3 chat templates.
+  - GGUF GPT-2 tokenizer presets for `dbrx`/`olmo2`, `refact` (legacy GPT-2 ByteLevel regex), and `smaug-bpe`/`smollm3` (Llama-3 regex, no default BOS), plus architecture inference when `tokenizer.ggml.pre` is absent.
+
+### Changed
+
+- `cuda_kernels.cu`/`cuda_kernels.ptx` regenerated with paged KV and scaled-add kernels; `cudaKernelNames` updated.
+- Dense CPU/CUDA loaders and forwards extended for OLMo 2, Granite and SmolLM3; `modelConfig` gained multipliers, `UseRopeLayers`, and GGUF helpers. GGUF Q/K row un-permutation now covers Granite and SmolLM3 (llama.cpp NORM-RoPE layout) in addition to llama/Mistral, while OLMo 2 stays on the unpermuted NEOX layout.
+- `LoadModel` error/doc strings and `ModelType` docs list the new families; `Chat` shares its template/streaming implementation with `Engine`.
+- Version bumped to `0.5.0`; README, architecture guide and contributing guide updated with Engine usage, paged KV cache design, new families, GGUF metadata presets and tests.
+
+### Verified
+
+- Synthetic OLMo 2, Granite 3.1 and SmolLM3 checkpoints (safetensors, float32) match PyTorch `transformers` 5.24 last-token logits to maximum absolute difference ~5e-7 (OLMo 2), ~1e-7 (Granite) and ~5e-7 (SmolLM3); CPU/CUDA parity ~0.
+- Tokenizers for OLMo 2, Granite 3.1 and SmolLM3 `tokenizer.json` files match Python `tokenizers` 0.23.3 on mixed English/Unicode/digit/whitespace/special-token strings with zero encode differences; rendered chat templates match `transformers` byte-for-byte (including Granite date/system header and SmolLM3 thinking-mode header).
+- GGUF metadata config/tensor/canonicalization and tokenizer pre-tokenizer (`dbrx`, `refact`, `smaug-bpe`) tests pass with synthetic quantized OLMo 2/Granite/SmolLM3 GGUF models on CPU and CUDA.
+- Tokenizers reconstructed from the real GGUF metadata of `OLMo-2-0425-1B-Instruct` Q4_K_M (`dbrx`), `granite-3.1-2b-instruct` Q4_K_M (`refact`) and `SmolLM3-3B` Q4_K_M (`smaug-bpe`) match their original `tokenizer.json` tokenizers with zero encode/decode mismatches on mixed English/Unicode/whitespace/special-token strings; their embedded chat templates render successfully (Granite and SmolLM3 carry their own GGUF templates, which intentionally differ from newer Hub tokenizer templates).
+- `allenai/OLMo-2-0425-1B-Instruct-GGUF` Q4_K_M (Q4_K/Q6_K): CPU last-token logits vs PyTorch manual GGUF dequant reference max diff ~2.2e-5, CUDA vs PyTorch ~1.0e-5, CPU vs CUDA ~2.3e-5; 8 greedy tokens exact vs PyTorch ("The capital of France is" -> " Paris, and the largest city in France"); `Engine` CPU/CUDA output matches `Generate`, GPU `GenerateBatch` matches, and Engine streaming `Chat` answers "The capital of France is Paris.".
+- `bartowski/granite-3.1-2b-instruct-GGUF` Q4_K_M (Q4_K/Q6_K): CPU last-token logits vs PyTorch ~3.9e-5, CUDA vs PyTorch ~1.3e-5, CPU vs CUDA ~3.7e-5; 8 greedy tokens exact vs PyTorch (" Paris.\n\nThe Eiff"); `Engine` CPU/CUDA `Generate` and GPU `GenerateBatch` match generation, and streaming Engine `Chat` works.
+- `unsloth/SmolLM3-3B-GGUF` Q4_K_M (Q4_K/Q6_K): CPU last-token logits vs PyTorch ~4.7e-5, CUDA vs PyTorch ~3.1e-5, CPU vs CUDA ~3.4e-5; 8 greedy tokens exact vs PyTorch (" Paris. The city of Paris is located"); `Engine` CPU/CUDA `Generate` and GPU `GenerateBatch` match generation, and streaming Engine `Chat` works (default thinking mode emits `<think>`).
+- All three real Q4_K_M GGUF files were SHA-256 verified against their Hub LFS digests before model verification.
+
 ## [0.4.0] - 2026-12-19
 
 ### Added

@@ -67,7 +67,79 @@ func TestParseModelConfigFamilies(t *testing.T) {
 		t.Errorf("unexpected qwen3 config: %+v", cfg)
 	}
 
-	// Gemma 2: defaults for activation/softcaps/norm/tie.
+	// OLMo 2: no input/pre-FF norms, explicit rope theta, untied output.
+	cfg, err = parseModelConfig([]byte(`{
+		"architectures":["Olmo2ForCausalLM"],"model_type":"olmo2",
+		"hidden_size":2048,"intermediate_size":8192,"num_hidden_layers":16,
+		"num_attention_heads":16,"num_key_value_heads":16,
+		"vocab_size":100352,"max_position_embeddings":4096,"rope_theta":500000,
+		"tie_word_embeddings":false,"attention_bias":false,"rms_norm_eps":1e-6,
+		"eos_token_id":100257
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ModelType != "olmo2" || cfg.Architecture != "Olmo2ForCausalLM" || cfg.TieWordEmbeddings ||
+		cfg.RopeTheta != 500000 || cfg.HeadDim != 128 || cfg.NumKVHeads != 16 {
+		t.Errorf("unexpected olmo2 config: %+v", cfg)
+	}
+
+	// Granite 3.1: scalar multipliers, logits scaling and attention scale.
+	cfg, err = parseModelConfig([]byte(`{
+		"architectures":["GraniteForCausalLM"],"model_type":"granite",
+		"hidden_size":2048,"intermediate_size":8192,"num_hidden_layers":40,
+		"num_attention_heads":32,"num_key_value_heads":8,
+		"vocab_size":49155,"max_position_embeddings":131072,"rope_theta":5000000,
+		"embedding_multiplier":12.0,"residual_multiplier":0.22,
+		"attention_multiplier":0.015625,"logits_scaling":8.0,
+		"rms_norm_eps":1e-5,"tie_word_embeddings":true,"attention_bias":false,
+		"eos_token_id":0
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ModelType != "granite" || cfg.Architecture != "GraniteForCausalLM" ||
+		cfg.EmbeddingMultiplier != 12 || cfg.ResidualMultiplier != 0.22 ||
+		cfg.AttentionMultiplier != 0.015625 || cfg.LogitsScaling != 8 ||
+		cfg.RMSNormEps != 1e-5 || cfg.RopeTheta != 5000000 {
+		t.Errorf("unexpected granite config: %+v", cfg)
+	}
+
+	// SmolLM3: explicit no_rope_layers array maps 1 -> use RoPE, 0 -> NoPE.
+	cfg, err = parseModelConfig([]byte(`{
+		"architectures":["SmolLM3ForCausalLM"],"model_type":"smollm3",
+		"hidden_size":2048,"intermediate_size":11008,"num_hidden_layers":4,
+		"num_attention_heads":16,"num_key_value_heads":4,
+		"vocab_size":128256,"max_position_embeddings":65536,"rope_theta":5000000,
+		"no_rope_layers":[1,0,1,1],"tie_word_embeddings":true
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ModelType != "smollm3" || len(cfg.UseRopeLayers) != 4 ||
+		!cfg.UseRopeLayers[0] || cfg.UseRopeLayers[1] || !cfg.UseRopeLayers[2] || !cfg.UseRopeLayers[3] {
+		t.Errorf("unexpected smollm3 config: %+v", cfg)
+	}
+	// SmolLM3 default pattern without an explicit array: NoPE every 4th layer.
+	cfg, err = parseModelConfig([]byte(`{
+		"architectures":["SmolLM3ForCausalLM"],"model_type":"smollm3",
+		"hidden_size":64,"intermediate_size":128,"num_hidden_layers":8,
+		"num_attention_heads":4,"num_key_value_heads":2,"vocab_size":100,
+		"max_position_embeddings":128
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.UseRopeLayers) != 8 {
+		t.Fatalf("smollm3 default no_rope_layers = %v", cfg.UseRopeLayers)
+	}
+	for i, use := range cfg.UseRopeLayers {
+		if want := (i+1)%4 != 0; use != want {
+			t.Errorf("smollm3 default layer %d UseRope=%v want %v", i, use, want)
+		}
+	}
+
+	// Gemma 2: defaults for activation/softcaps/norm/tie.	// Gemma 2: defaults for activation/softcaps/norm/tie.
 	cfg, err = parseModelConfig([]byte(`{
 		"architectures":["Gemma2ForCausalLM"],"model_type":"gemma2",
 		"hidden_size":2304,"intermediate_size":9216,"num_hidden_layers":26,
@@ -442,7 +514,7 @@ func equalInts(a, b []int) bool {
 
 func TestArchitectureRegistry(t *testing.T) {
 	got := supportedModelTypes()
-	want := []string{"gemma2", "gemma3", "llama", "mistral", "phi3", "qwen2", "qwen3"}
+	want := []string{"gemma2", "gemma3", "granite", "llama", "mistral", "olmo2", "phi3", "qwen2", "qwen3", "smollm3"}
 	if len(got) != len(want) {
 		t.Fatalf("supportedModelTypes = %v, want %v", got, want)
 	}

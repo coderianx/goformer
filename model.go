@@ -295,9 +295,10 @@ type CausalLM struct {
 }
 
 // LoadModel loads a causal language model by Hugging Face model ID, or from a
-// local directory containing config.json and safetensors weights. Supported
+// local directory containing config.json and safetensors weights (or from a
+// GGUF file with WithGGUFFile / a direct local .gguf path). Supported
 // architectures: Qwen2/Qwen2.5, Llama 3, Qwen3, Gemma 2, Gemma 3, Mistral/
-// Ministral and Phi-3/Phi-3.5/Phi-4-mini/Phi-4.
+// Ministral, Phi-3/Phi-3.5/Phi-4-mini/Phi-4, OLMo 2, Granite 3.x and SmolLM3.
 func LoadModel(modelID string, opts ...LoadOption) (*CausalLM, error) {
 	lc := defaultLoadConfig()
 	for _, o := range opts {
@@ -474,7 +475,7 @@ func (m *CausalLM) Device() string {
 }
 
 // ModelType returns the model family, e.g. "qwen2", "llama", "qwen3",
-// "gemma2", "gemma3", "mistral" or "phi3".
+// "gemma2", "gemma3", "mistral", "phi3", "olmo2", "granite" or "smollm3".
 func (m *CausalLM) ModelType() string {
 	if m == nil || m.cfg == nil {
 		return ""

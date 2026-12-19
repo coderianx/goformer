@@ -161,6 +161,9 @@ func init() {
 	registerArchitecture("qwen3", buildDenseModel)
 	registerArchitecture("mistral", buildDenseModel)
 	registerArchitecture("phi3", buildDenseModel)
+	registerArchitecture("olmo2", buildDenseModel)
+	registerArchitecture("granite", buildDenseModel)
+	registerArchitecture("smollm3", buildDenseModel)
 }
 
 func buildDenseModel(cfg *modelConfig, ws *weightStore) (causalModel, error) {
@@ -171,12 +174,18 @@ type denseLayer struct {
 	inputNorm    []float32
 	postAttnNorm []float32
 
+	// OLMo 2 post-norms (applied to attention/MLP outputs before residual add)
+	// and full-width Q/K RMSNorm weights.
+	attnOutNorm []float32
+	ffnOutNorm  []float32
+
 	qW, kW, vW, oW *tensor
 	qB, kB, vB     []float32 // optional (Qwen2)
-	qNorm, kNorm   []float32 // Qwen3 QK-norm
+	qNorm, kNorm   []float32 // Qwen3 per-head or OLMo2 full-width QK-norm
 
 	gateW, upW, downW *tensor
 
+	noRope    bool // SmolLM3 NoPE layers
 	isSliding bool
 	window    int
 }
@@ -204,6 +213,10 @@ type denseModel struct {
 	act               string
 	finalSoftcap      float32
 	embedScale        float32
+
+	olmo2              bool
+	residualMultiplier float32
+	logitsScaling      float32
 }
 
 func newDenseModel(cfg *modelConfig, ws *weightStore) (*denseModel, error) {
@@ -222,10 +235,25 @@ func newDenseModel(cfg *modelConfig, ws *weightStore) (*denseModel, error) {
 	m.qDim, m.kvDim, m.ropeDim = qDim, kvDim, ropeDim
 	m.normEps = float32(cfg.RMSNormEps)
 	m.attnScale = float32(1.0 / math.Sqrt(float64(headDim)))
+	if cfg.ModelType == "granite" && cfg.AttentionMultiplier > 0 {
+		m.attnScale = float32(cfg.AttentionMultiplier)
+	}
 	m.act = cfg.HiddenAct
 	m.finalSoftcap = float32(cfg.FinalLogitSoftcap)
-	m.embedScale = 1.0
-	m.qkNorm = cfg.ModelType == "qwen3"
+	m.embedScale = float32(cfg.EmbeddingMultiplier)
+	if m.embedScale == 0 {
+		m.embedScale = 1
+	}
+	m.olmo2 = cfg.ModelType == "olmo2"
+	m.residualMultiplier = float32(cfg.ResidualMultiplier)
+	if m.residualMultiplier == 0 {
+		m.residualMultiplier = 1
+	}
+	m.logitsScaling = float32(cfg.LogitsScaling)
+	if m.logitsScaling == 0 {
+		m.logitsScaling = 1
+	}
+	m.qkNorm = cfg.ModelType == "qwen3" || cfg.ModelType == "olmo2"
 
 	var inv []float64
 	var ropeScale float32
@@ -284,18 +312,9 @@ func newDenseModel(cfg *modelConfig, ws *weightStore) (*denseModel, error) {
 	for i := 0; i < cfg.NumLayers; i++ {
 		p := fmt.Sprintf("layers.%d.", i)
 		l := &m.layers[i]
-		if l.inputNorm, err = mustVector(ws, prefixes, p+"input_layernorm.weight", hidden); err != nil {
-			return nil, err
-		}
-		if l.postAttnNorm, err = mustVector(ws, prefixes, p+"post_attention_layernorm.weight", hidden); err != nil {
-			return nil, err
-		}
-		if cfg.ModelType == "phi3" {
-			// Phi-3/3.5/Phi-4 checkpoints usually fuse QKV and gate/up
-			// projections into single matrices (HF safetensors and GGUF).
-			// Expose contiguous row views so the rest of the dense forward
-			// path stays unchanged. Some converted checkpoints keep separate
-			// projections; accept those too.
+		if cfg.ModelType == "olmo2" {
+			// OLMo 2 has no input/pre-MLP norms; it uses full-width Q/K
+			// RMSNorm and post-attention/post-FFN norms before residual adds.
 			if _, _, fused := pickTensor(ws, prefixes, p+"self_attn.qkv_proj.weight"); fused {
 				qkv, err := mustMatrix(ws, prefixes, p+"self_attn.qkv_proj.weight", qDim+2*kvDim, hidden)
 				if err != nil {
@@ -318,6 +337,18 @@ func newDenseModel(cfg *modelConfig, ws *weightStore) (*denseModel, error) {
 			if l.oW, err = mustMatrix(ws, prefixes, p+"self_attn.o_proj.weight", hidden, qDim); err != nil {
 				return nil, err
 			}
+			if l.qNorm, err = mustVector(ws, prefixes, p+"self_attn.q_norm.weight", qDim); err != nil {
+				return nil, err
+			}
+			if l.kNorm, err = mustVector(ws, prefixes, p+"self_attn.k_norm.weight", kvDim); err != nil {
+				return nil, err
+			}
+			if l.attnOutNorm, err = mustVector(ws, prefixes, p+"post_attention_layernorm.weight", hidden); err != nil {
+				return nil, err
+			}
+			if l.ffnOutNorm, err = mustVector(ws, prefixes, p+"post_feedforward_layernorm.weight", hidden); err != nil {
+				return nil, err
+			}
 			if _, _, fused := pickTensor(ws, prefixes, p+"mlp.gate_up_proj.weight"); fused {
 				gateUp, err := mustMatrix(ws, prefixes, p+"mlp.gate_up_proj.weight", 2*inter, hidden)
 				if err != nil {
@@ -337,46 +368,103 @@ func newDenseModel(cfg *modelConfig, ws *weightStore) (*denseModel, error) {
 				return nil, err
 			}
 		} else {
-			if l.qW, err = mustMatrix(ws, prefixes, p+"self_attn.q_proj.weight", qDim, hidden); err != nil {
+			if l.inputNorm, err = mustVector(ws, prefixes, p+"input_layernorm.weight", hidden); err != nil {
 				return nil, err
 			}
-			if l.kW, err = mustMatrix(ws, prefixes, p+"self_attn.k_proj.weight", kvDim, hidden); err != nil {
+			if l.postAttnNorm, err = mustVector(ws, prefixes, p+"post_attention_layernorm.weight", hidden); err != nil {
 				return nil, err
 			}
-			if l.vW, err = mustMatrix(ws, prefixes, p+"self_attn.v_proj.weight", kvDim, hidden); err != nil {
-				return nil, err
-			}
-			if l.oW, err = mustMatrix(ws, prefixes, p+"self_attn.o_proj.weight", hidden, qDim); err != nil {
-				return nil, err
-			}
-			if cfg.AttentionBias {
-				if l.qB, err = optionalVector(ws, prefixes, p+"self_attn.q_proj.bias", qDim); err != nil {
+			if cfg.ModelType == "phi3" {
+				// Phi-3/3.5/Phi-4 checkpoints usually fuse QKV and gate/up
+				// projections into single matrices (HF safetensors and GGUF).
+				// Expose contiguous row views so the rest of the dense forward
+				// path stays unchanged. Some converted checkpoints keep separate
+				// projections; accept those too.
+				if _, _, fused := pickTensor(ws, prefixes, p+"self_attn.qkv_proj.weight"); fused {
+					qkv, err := mustMatrix(ws, prefixes, p+"self_attn.qkv_proj.weight", qDim+2*kvDim, hidden)
+					if err != nil {
+						return nil, err
+					}
+					l.qW = sliceTensorRows(qkv, 0, qDim)
+					l.kW = sliceTensorRows(qkv, qDim, kvDim)
+					l.vW = sliceTensorRows(qkv, qDim+kvDim, kvDim)
+				} else {
+					if l.qW, err = mustMatrix(ws, prefixes, p+"self_attn.q_proj.weight", qDim, hidden); err != nil {
+						return nil, err
+					}
+					if l.kW, err = mustMatrix(ws, prefixes, p+"self_attn.k_proj.weight", kvDim, hidden); err != nil {
+						return nil, err
+					}
+					if l.vW, err = mustMatrix(ws, prefixes, p+"self_attn.v_proj.weight", kvDim, hidden); err != nil {
+						return nil, err
+					}
+				}
+				if l.oW, err = mustMatrix(ws, prefixes, p+"self_attn.o_proj.weight", hidden, qDim); err != nil {
 					return nil, err
 				}
-				if l.kB, err = optionalVector(ws, prefixes, p+"self_attn.k_proj.bias", kvDim); err != nil {
+				if _, _, fused := pickTensor(ws, prefixes, p+"mlp.gate_up_proj.weight"); fused {
+					gateUp, err := mustMatrix(ws, prefixes, p+"mlp.gate_up_proj.weight", 2*inter, hidden)
+					if err != nil {
+						return nil, err
+					}
+					l.gateW = sliceTensorRows(gateUp, 0, inter)
+					l.upW = sliceTensorRows(gateUp, inter, inter)
+				} else {
+					if l.gateW, err = mustMatrix(ws, prefixes, p+"mlp.gate_proj.weight", inter, hidden); err != nil {
+						return nil, err
+					}
+					if l.upW, err = mustMatrix(ws, prefixes, p+"mlp.up_proj.weight", inter, hidden); err != nil {
+						return nil, err
+					}
+				}
+				if l.downW, err = mustMatrix(ws, prefixes, p+"mlp.down_proj.weight", hidden, inter); err != nil {
 					return nil, err
 				}
-				if l.vB, err = optionalVector(ws, prefixes, p+"self_attn.v_proj.bias", kvDim); err != nil {
+			} else {
+				if l.qW, err = mustMatrix(ws, prefixes, p+"self_attn.q_proj.weight", qDim, hidden); err != nil {
+					return nil, err
+				}
+				if l.kW, err = mustMatrix(ws, prefixes, p+"self_attn.k_proj.weight", kvDim, hidden); err != nil {
+					return nil, err
+				}
+				if l.vW, err = mustMatrix(ws, prefixes, p+"self_attn.v_proj.weight", kvDim, hidden); err != nil {
+					return nil, err
+				}
+				if l.oW, err = mustMatrix(ws, prefixes, p+"self_attn.o_proj.weight", hidden, qDim); err != nil {
+					return nil, err
+				}
+				if cfg.AttentionBias {
+					if l.qB, err = optionalVector(ws, prefixes, p+"self_attn.q_proj.bias", qDim); err != nil {
+						return nil, err
+					}
+					if l.kB, err = optionalVector(ws, prefixes, p+"self_attn.k_proj.bias", kvDim); err != nil {
+						return nil, err
+					}
+					if l.vB, err = optionalVector(ws, prefixes, p+"self_attn.v_proj.bias", kvDim); err != nil {
+						return nil, err
+					}
+				}
+				if m.qkNorm {
+					if l.qNorm, err = mustVector(ws, prefixes, p+"self_attn.q_norm.weight", headDim); err != nil {
+						return nil, err
+					}
+					if l.kNorm, err = mustVector(ws, prefixes, p+"self_attn.k_norm.weight", headDim); err != nil {
+						return nil, err
+					}
+				}
+				if l.gateW, err = mustMatrix(ws, prefixes, p+"mlp.gate_proj.weight", inter, hidden); err != nil {
+					return nil, err
+				}
+				if l.upW, err = mustMatrix(ws, prefixes, p+"mlp.up_proj.weight", inter, hidden); err != nil {
+					return nil, err
+				}
+				if l.downW, err = mustMatrix(ws, prefixes, p+"mlp.down_proj.weight", hidden, inter); err != nil {
 					return nil, err
 				}
 			}
-			if m.qkNorm {
-				if l.qNorm, err = mustVector(ws, prefixes, p+"self_attn.q_norm.weight", headDim); err != nil {
-					return nil, err
-				}
-				if l.kNorm, err = mustVector(ws, prefixes, p+"self_attn.k_norm.weight", headDim); err != nil {
-					return nil, err
-				}
-			}
-			if l.gateW, err = mustMatrix(ws, prefixes, p+"mlp.gate_proj.weight", inter, hidden); err != nil {
-				return nil, err
-			}
-			if l.upW, err = mustMatrix(ws, prefixes, p+"mlp.up_proj.weight", inter, hidden); err != nil {
-				return nil, err
-			}
-			if l.downW, err = mustMatrix(ws, prefixes, p+"mlp.down_proj.weight", hidden, inter); err != nil {
-				return nil, err
-			}
+		}
+		if cfg.UseRopeLayers != nil && i < len(cfg.UseRopeLayers) && !cfg.UseRopeLayers[i] {
+			l.noRope = true
 		}
 		switch cfg.ModelType {
 		case "qwen3":
@@ -499,40 +587,78 @@ func (m *denseModel) prefillChunkCPU(tokens []int, startPos int, st *runState, i
 	}
 	for li := range m.layers {
 		l := &m.layers[li]
+		window := 0
+		if l.isSliding {
+			window = l.window
+		}
+		if m.olmo2 {
+			// OLMo 2: Q/K full-width norm, post-attention/FFN norms.
+			matmulCPU(l.qW, p.x[:hC], nil, p.q[:qC], m.qDim, m.hidden, C)
+			rmsNormRows(p.q[:qC], l.qNorm, p.q[:qC], C, m.qDim, m.normEps, false)
+			if !l.noRope {
+				for c := 0; c < C; c++ {
+					applyRoPEHeads(p.q[c*m.qDim:(c+1)*m.qDim], m.numHeads, m.headDim, m.ropeDim, startPos+c, inv, attnScale)
+				}
+			}
+			matmulCPU(l.kW, p.x[:hC], nil, p.kTmp[:kvC], m.kvDim, m.hidden, C)
+			rmsNormRows(p.kTmp[:kvC], l.kNorm, p.kTmp[:kvC], C, m.kvDim, m.normEps, false)
+			if !l.noRope {
+				for c := 0; c < C; c++ {
+					applyRoPEHeads(p.kTmp[c*m.kvDim:(c+1)*m.kvDim], m.numKV, m.headDim, m.ropeDim, startPos+c, inv, attnScale)
+				}
+			}
+			matmulCPU(l.vW, p.x[:hC], nil, p.vTmp[:kvC], m.kvDim, m.hidden, C)
+			for c := 0; c < C; c++ {
+				copy(st.kCache[li][(startPos+c)*m.kvDim:(startPos+c+1)*m.kvDim], p.kTmp[c*m.kvDim:(c+1)*m.kvDim])
+				copy(st.vCache[li][(startPos+c)*m.kvDim:(startPos+c+1)*m.kvDim], p.vTmp[c*m.kvDim:(c+1)*m.kvDim])
+			}
+			attentionChunkCPU(p.q[:qC], p.attn[:qC], st.kCache[li], st.vCache[li], m.numHeads, m.numKV, m.headDim, startPos, C, window, m.attnScale, 0, st.scores)
+			matmulCPU(l.oW, p.attn[:qC], nil, p.tmp[:hC], m.hidden, m.qDim, C)
+			rmsNormRows(p.tmp[:hC], l.attnOutNorm, p.tmp[:hC], C, m.hidden, m.normEps, false)
+			addInPlace(p.x[:hC], p.tmp[:hC])
+			matmulCPU(l.gateW, p.x[:hC], nil, p.gate[:interC], m.inter, m.hidden, C)
+			matmulCPU(l.upW, p.x[:hC], nil, p.up[:interC], m.inter, m.hidden, C)
+			applyActivation(p.gate[:interC], m.act)
+			mulInPlace(p.gate[:interC], p.gate[:interC], p.up[:interC])
+			matmulCPU(l.downW, p.gate[:interC], nil, p.tmp[:hC], m.hidden, m.inter, C)
+			rmsNormRows(p.tmp[:hC], l.ffnOutNorm, p.tmp[:hC], C, m.hidden, m.normEps, false)
+			addInPlace(p.x[:hC], p.tmp[:hC])
+			continue
+		}
 		rmsNormRows(p.x[:hC], l.inputNorm, p.xn[:hC], C, m.hidden, m.normEps, false)
 		matmulCPU(l.qW, p.xn[:hC], l.qB, p.q[:qC], m.qDim, m.hidden, C)
 		if m.qkNorm {
 			rmsNormHeadsRows(p.q[:qC], l.qNorm, m.numHeads, m.headDim, C, m.normEps, false)
 		}
-		for c := 0; c < C; c++ {
-			applyRoPEHeads(p.q[c*m.qDim:(c+1)*m.qDim], m.numHeads, m.headDim, m.ropeDim, startPos+c, inv, attnScale)
+		if !l.noRope {
+			for c := 0; c < C; c++ {
+				applyRoPEHeads(p.q[c*m.qDim:(c+1)*m.qDim], m.numHeads, m.headDim, m.ropeDim, startPos+c, inv, attnScale)
+			}
 		}
 		matmulCPU(l.kW, p.xn[:hC], l.kB, p.kTmp[:kvC], m.kvDim, m.hidden, C)
 		if m.qkNorm {
 			rmsNormHeadsRows(p.kTmp[:kvC], l.kNorm, m.numKV, m.headDim, C, m.normEps, false)
 		}
-		for c := 0; c < C; c++ {
-			applyRoPEHeads(p.kTmp[c*m.kvDim:(c+1)*m.kvDim], m.numKV, m.headDim, m.ropeDim, startPos+c, inv, attnScale)
+		if !l.noRope {
+			for c := 0; c < C; c++ {
+				applyRoPEHeads(p.kTmp[c*m.kvDim:(c+1)*m.kvDim], m.numKV, m.headDim, m.ropeDim, startPos+c, inv, attnScale)
+			}
 		}
 		matmulCPU(l.vW, p.xn[:hC], l.vB, p.vTmp[:kvC], m.kvDim, m.hidden, C)
 		for c := 0; c < C; c++ {
 			copy(st.kCache[li][(startPos+c)*m.kvDim:(startPos+c+1)*m.kvDim], p.kTmp[c*m.kvDim:(c+1)*m.kvDim])
 			copy(st.vCache[li][(startPos+c)*m.kvDim:(startPos+c+1)*m.kvDim], p.vTmp[c*m.kvDim:(c+1)*m.kvDim])
 		}
-		window := 0
-		if l.isSliding {
-			window = l.window
-		}
 		attentionChunkCPU(p.q[:qC], p.attn[:qC], st.kCache[li], st.vCache[li], m.numHeads, m.numKV, m.headDim, startPos, C, window, m.attnScale, 0, st.scores)
 		matmulCPU(l.oW, p.attn[:qC], nil, p.tmp[:hC], m.hidden, m.qDim, C)
-		addInPlace(p.x[:hC], p.tmp[:hC])
+		addScaledInPlace(p.x[:hC], p.tmp[:hC], m.residualMultiplier)
 		rmsNormRows(p.x[:hC], l.postAttnNorm, p.xn[:hC], C, m.hidden, m.normEps, false)
 		matmulCPU(l.gateW, p.xn[:hC], nil, p.gate[:interC], m.inter, m.hidden, C)
 		matmulCPU(l.upW, p.xn[:hC], nil, p.up[:interC], m.inter, m.hidden, C)
 		applyActivation(p.gate[:interC], m.act)
 		mulInPlace(p.gate[:interC], p.gate[:interC], p.up[:interC])
 		matmulCPU(l.downW, p.gate[:interC], nil, p.tmp[:hC], m.hidden, m.inter, C)
-		addInPlace(p.x[:hC], p.tmp[:hC])
+		addScaledInPlace(p.x[:hC], p.tmp[:hC], m.residualMultiplier)
 	}
 	rmsNormRows(p.x[:hC], m.norm, p.x[:hC], C, m.hidden, m.normEps, false)
 	copy(st.x, p.x[(C-1)*m.hidden:C*m.hidden])
@@ -543,6 +669,37 @@ func (m *denseModel) forwardTokenCPU(tokenID, pos int, st *runState, inv []float
 	m.embed.copyRowTo(tokenID, st.x, m.embedScale)
 	for li := range m.layers {
 		l := &m.layers[li]
+		window := 0
+		if l.isSliding {
+			window = l.window
+		}
+		if m.olmo2 {
+			l.qW.matvec(st.x, st.q)
+			rmsNorm(st.q, l.qNorm, st.q, m.normEps, false)
+			if !l.noRope {
+				applyRoPEHeads(st.q, m.numHeads, m.headDim, m.ropeDim, pos, inv, attnScale)
+			}
+			kSlice := st.kCache[li][pos*m.kvDim : (pos+1)*m.kvDim]
+			l.kW.matvec(st.x, kSlice)
+			rmsNorm(kSlice, l.kNorm, kSlice, m.normEps, false)
+			if !l.noRope {
+				applyRoPEHeads(kSlice, m.numKV, m.headDim, m.ropeDim, pos, inv, attnScale)
+			}
+			vSlice := st.vCache[li][pos*m.kvDim : (pos+1)*m.kvDim]
+			l.vW.matvec(st.x, vSlice)
+			attentionDecode(st.q, st.attn, st.kCache[li], st.vCache[li], m.numHeads, m.numKV, m.headDim, pos, window, m.attnScale, 0, st.scores)
+			l.oW.matvec(st.attn, st.xn)
+			rmsNorm(st.xn, l.attnOutNorm, st.xn, m.normEps, false)
+			addInPlace(st.x, st.xn)
+			l.gateW.matvec(st.x, st.gate)
+			l.upW.matvec(st.x, st.up)
+			applyActivation(st.gate, m.act)
+			mulInPlace(st.gate, st.gate, st.up)
+			l.downW.matvec(st.gate, st.xn)
+			rmsNorm(st.xn, l.ffnOutNorm, st.xn, m.normEps, false)
+			addInPlace(st.x, st.xn)
+			continue
+		}
 		rmsNorm(st.x, l.inputNorm, st.xn, m.normEps, false)
 
 		// Queries.
@@ -551,7 +708,9 @@ func (m *denseModel) forwardTokenCPU(tokenID, pos int, st *runState, inv []float
 		if m.qkNorm {
 			rmsNormHeads(st.q, l.qNorm, m.numHeads, m.headDim, m.normEps, false)
 		}
-		applyRoPEHeads(st.q, m.numHeads, m.headDim, m.ropeDim, pos, inv, attnScale)
+		if !l.noRope {
+			applyRoPEHeads(st.q, m.numHeads, m.headDim, m.ropeDim, pos, inv, attnScale)
+		}
 
 		// Keys and values are written directly into the KV cache.
 		kSlice := st.kCache[li][pos*m.kvDim : (pos+1)*m.kvDim]
@@ -560,19 +719,17 @@ func (m *denseModel) forwardTokenCPU(tokenID, pos int, st *runState, inv []float
 		if m.qkNorm {
 			rmsNormHeads(kSlice, l.kNorm, m.numKV, m.headDim, m.normEps, false)
 		}
-		applyRoPEHeads(kSlice, m.numKV, m.headDim, m.ropeDim, pos, inv, attnScale)
+		if !l.noRope {
+			applyRoPEHeads(kSlice, m.numKV, m.headDim, m.ropeDim, pos, inv, attnScale)
+		}
 
 		vSlice := st.vCache[li][pos*m.kvDim : (pos+1)*m.kvDim]
 		l.vW.matvec(st.xn, vSlice)
 		addBias(vSlice, l.vB)
 
-		window := 0
-		if l.isSliding {
-			window = l.window
-		}
 		attentionDecode(st.q, st.attn, st.kCache[li], st.vCache[li], m.numHeads, m.numKV, m.headDim, pos, window, m.attnScale, 0, st.scores)
 		l.oW.matvec(st.attn, st.xn)
-		addInPlace(st.x, st.xn)
+		addScaledInPlace(st.x, st.xn, m.residualMultiplier)
 
 		// MLP (SwiGLU / GeGLU).
 		rmsNorm(st.x, l.postAttnNorm, st.xn, m.normEps, false)
@@ -581,7 +738,7 @@ func (m *denseModel) forwardTokenCPU(tokenID, pos int, st *runState, inv []float
 		applyActivation(st.gate, m.act)
 		mulInPlace(st.gate, st.gate, st.up)
 		l.downW.matvec(st.gate, st.xn)
-		addInPlace(st.x, st.xn)
+		addScaledInPlace(st.x, st.xn, m.residualMultiplier)
 	}
 	rmsNorm(st.x, m.norm, st.x, m.normEps, false)
 }
@@ -599,6 +756,9 @@ func (m *denseModel) logitsCPU(st *runState, out []float32) {
 	} else {
 		// Tied embeddings: the embedding matrix [vocab, hidden] is the lm_head.
 		m.embed.matvec(st.x, out)
+	}
+	if m.logitsScaling != 0 && m.logitsScaling != 1 {
+		scaleInPlace(out, 1/m.logitsScaling)
 	}
 	if m.finalSoftcap > 0 {
 		cap := m.finalSoftcap

@@ -618,6 +618,107 @@ func TestGGUFConfigFromMetadata(t *testing.T) {
 		t.Errorf("gemma2 GGUF config = %+v", gcfg)
 	}
 
+	// OLMo 2 GGUF metadata (no input norm, post-attention/post-FFN norms,
+	// output present so embeddings are not tied).
+	og := &ggufFile{
+		meta: map[string]ggufValue{},
+		tensors: map[string]*tensor{
+			"token_embd.weight": {dtype: dtypeF32, shape: []int{90, 32}},
+			"output.weight":     {dtype: dtypeF32, shape: []int{90, 32}},
+		},
+	}
+	setO := func(k string, v any) { og.meta[k] = ggufValue{v: v} }
+	for k, v := range map[string]any{
+		"general.architecture":                   "olmo2",
+		"olmo2.block_count":                      int64(2),
+		"olmo2.context_length":                   int64(4096),
+		"olmo2.embedding_length":                 int64(32),
+		"olmo2.feed_forward_length":              int64(64),
+		"olmo2.attention.head_count":             int64(4),
+		"olmo2.attention.head_count_kv":          int64(4),
+		"olmo2.rope.freq_base":                   float64(500000),
+		"olmo2.attention.layer_norm_rms_epsilon": float64(1e-6),
+	} {
+		setO(k, v)
+	}
+	ocfg, err := modelConfigFromGGUF(og)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ocfg.ModelType != "olmo2" || ocfg.Architecture != "Olmo2ForCausalLM" || ocfg.TieWordEmbeddings || ocfg.HeadDim != 8 || ocfg.RopeTheta != 500000 {
+		t.Errorf("olmo2 GGUF config = %+v", ocfg)
+	}
+
+	// Granite 3.1 scalar multipliers and logits scaling.
+	grg := &ggufFile{
+		meta: map[string]ggufValue{},
+		tensors: map[string]*tensor{
+			"token_embd.weight": {dtype: dtypeF32, shape: []int{100, 32}},
+		},
+	}
+	setGr := func(k string, v any) { grg.meta[k] = ggufValue{v: v} }
+	for k, v := range map[string]any{
+		"general.architecture":                     "granite",
+		"granite.block_count":                      int64(2),
+		"granite.context_length":                   int64(131072),
+		"granite.embedding_length":                 int64(32),
+		"granite.feed_forward_length":              int64(64),
+		"granite.attention.head_count":             int64(4),
+		"granite.attention.head_count_kv":          int64(2),
+		"granite.rope.freq_base":                   float64(5000000),
+		"granite.rope.dimension_count":             int64(8),
+		"granite.attention.layer_norm_rms_epsilon": float64(1e-5),
+		"granite.attention.scale":                  float64(0.015625),
+		"granite.embedding_scale":                  float64(12),
+		"granite.residual_scale":                   float64(0.22),
+		"granite.logit_scale":                      float64(8),
+	} {
+		setGr(k, v)
+	}
+	grcfg, err := modelConfigFromGGUF(grg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grcfg.ModelType != "granite" || grcfg.Architecture != "GraniteForCausalLM" || !grcfg.TieWordEmbeddings ||
+		grcfg.EmbeddingMultiplier != 12 || grcfg.ResidualMultiplier != 0.22 || grcfg.AttentionMultiplier != 0.015625 || grcfg.LogitsScaling != 8 {
+		t.Errorf("granite GGUF config = %+v", grcfg)
+	}
+
+	// SmolLM3 metadata: default NoPE every 4th layer.
+	smg := &ggufFile{
+		meta: map[string]ggufValue{},
+		tensors: map[string]*tensor{
+			"token_embd.weight": {dtype: dtypeF32, shape: []int{100, 32}},
+		},
+	}
+	setSm := func(k string, v any) { smg.meta[k] = ggufValue{v: v} }
+	for k, v := range map[string]any{
+		"general.architecture":                     "smollm3",
+		"smollm3.block_count":                      int64(8),
+		"smollm3.context_length":                   int64(65536),
+		"smollm3.embedding_length":                 int64(32),
+		"smollm3.feed_forward_length":              int64(64),
+		"smollm3.attention.head_count":             int64(4),
+		"smollm3.attention.head_count_kv":          int64(2),
+		"smollm3.rope.freq_base":                   float64(5000000),
+		"smollm3.attention.layer_norm_rms_epsilon": float64(1e-6),
+	} {
+		setSm(k, v)
+	}
+	smcfg, err := modelConfigFromGGUF(smg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if smcfg.ModelType != "smollm3" || smcfg.Architecture != "SmolLM3ForCausalLM" || !smcfg.TieWordEmbeddings || len(smcfg.UseRopeLayers) != 8 {
+		t.Fatalf("smollm3 GGUF config = %+v", smcfg)
+	}
+	for i, use := range smcfg.UseRopeLayers {
+		want := (i+1)%4 != 0
+		if use != want {
+			t.Errorf("smollm3 layer %d UseRope = %v, want %v", i, use, want)
+		}
+	}
+
 	// Unsupported architecture and missing metadata errors.
 	bad := &ggufFile{meta: map[string]ggufValue{"general.architecture": {v: "gpt2"}}}
 	if _, err := modelConfigFromGGUF(bad); err == nil {
@@ -720,6 +821,61 @@ func TestGGUFCanonicalNamesAndPermutation(t *testing.T) {
 	if n, ok := canonicalGGUFWeightName("blk.3.post_ffw_norm.weight", tv, gc); !ok || n != "model.layers.3.post_feedforward_layernorm.weight" {
 		t.Errorf("gemma post_ffw_norm -> %q %v", n, ok)
 	}
+	// OLMo 2 post norms and full-width Q/K norms.
+	oc := &modelConfig{ModelType: "olmo2"}
+	for name, want := range map[string]string{
+		"blk.1.attn_q_norm.weight":         "model.layers.1.self_attn.q_norm.weight",
+		"blk.1.attn_k_norm.weight":         "model.layers.1.self_attn.k_norm.weight",
+		"blk.1.post_attention_norm.weight": "model.layers.1.post_attention_layernorm.weight",
+		"blk.1.post_ffw_norm.weight":       "model.layers.1.post_feedforward_layernorm.weight",
+	} {
+		if n, ok := canonicalGGUFWeightName(name, tv, oc); !ok || n != want {
+			t.Errorf("olmo2 %s -> %q %v, want %q", name, n, ok, want)
+		}
+	}
+	// Granite shares the standard dense tensor map.
+	grc := &modelConfig{ModelType: "granite"}
+	if n, ok := canonicalGGUFWeightName("blk.1.ffn_norm.weight", tv, grc); !ok || n != "model.layers.1.post_attention_layernorm.weight" {
+		t.Errorf("granite ffn_norm -> %q %v", n, ok)
+	}
+	// Q/K row un-permutation applies to NORM-RoPE GGUF architectures:
+	// llama/Mistral, granite and smollm3 (but not olmo2/qwen/gemma/phi3).
+	qkTensor := &tensor{dtype: dtypeF32, shape: []int{16, 32}}
+	for _, arch := range []string{"llama", "granite", "smollm3"} {
+		g2 := &ggufFile{
+			meta: map[string]ggufValue{"general.architecture": {v: arch}},
+			tensors: map[string]*tensor{
+				"blk.0.attn_q.weight": qkTensor,
+				"blk.0.attn_k.weight": &tensor{dtype: dtypeF32, shape: []int{8, 32}},
+			},
+		}
+		cfg2 := &modelConfig{ModelType: arch, HiddenSize: 32, IntermediateSize: 16, NumHeads: 2, NumKVHeads: 1, HeadDim: 8}
+		ws2, err := weightStoreFromGGUF(g2, cfg2)
+		if err != nil {
+			t.Fatalf("%s weightStoreFromGGUF: %v", arch, err)
+		}
+		if ws2.tensors["model.layers.0.self_attn.q_proj.weight"].rowOrder == nil ||
+			ws2.tensors["model.layers.0.self_attn.k_proj.weight"].rowOrder == nil {
+			t.Errorf("%s Q/K rowOrder missing", arch)
+		}
+	}
+	for _, arch := range []string{"olmo2", "qwen2", "gemma2", "phi3"} {
+		g2 := &ggufFile{
+			meta: map[string]ggufValue{"general.architecture": {v: arch}},
+			tensors: map[string]*tensor{
+				"blk.0.attn_q.weight": qkTensor,
+				"blk.0.attn_k.weight": &tensor{dtype: dtypeF32, shape: []int{8, 32}},
+			},
+		}
+		cfg2 := &modelConfig{ModelType: arch, HiddenSize: 32, IntermediateSize: 16, NumHeads: 2, NumKVHeads: 1, HeadDim: 8}
+		ws2, err := weightStoreFromGGUF(g2, cfg2)
+		if err != nil {
+			t.Fatalf("%s weightStoreFromGGUF: %v", arch, err)
+		}
+		if ws2.tensors["model.layers.0.self_attn.q_proj.weight"].rowOrder != nil {
+			t.Errorf("%s Q rowOrder unexpectedly set", arch)
+		}
+	}
 }
 
 func TestGGUFSyntheticEndToEnd(t *testing.T) {
@@ -788,6 +944,23 @@ func TestGGUFSyntheticEndToEnd(t *testing.T) {
 	if len(co) <= len(ids) {
 		t.Fatalf("CPU Generate produced no tokens: %v", co)
 	}
+	cpuEng, err := cpu.NewEngine(WithMaxBatchSize(2), WithKVPageSize(4), WithMaxKVBlocks(64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ceo, err := cpuEng.Generate(ids, WithMaxNewTokens(4), WithDoSample(false), WithRepetitionPenalty(1.0))
+	if err != nil {
+		t.Fatalf("CPU Engine on mixed quant GGUF: %v", err)
+	}
+	if len(ceo) != len(co) {
+		t.Fatalf("CPU Engine output len=%d want %d", len(ceo), len(co))
+	}
+	for i := range co {
+		if co[i] != ceo[i] {
+			t.Fatalf("CPU Engine mismatch at %d: %d vs %d", i, ceo[i], co[i])
+		}
+	}
+	cpuEng.Close()
 	if len(AvailableDevices()) > 0 {
 		gpu, err := LoadModel(path, WithDevice("cuda"))
 		if err != nil {
@@ -815,6 +988,23 @@ func TestGGUFSyntheticEndToEnd(t *testing.T) {
 				t.Fatalf("CPU/CUDA generate mismatch at %d: %v vs %v", i, co[i], goTok[i])
 			}
 		}
+		gpuEng, err := gpu.NewEngine(WithMaxBatchSize(2), WithKVPageSize(4), WithMaxKVBlocks(64))
+		if err != nil {
+			t.Fatal(err)
+		}
+		geo, err := gpuEng.Generate(ids, WithMaxNewTokens(4), WithDoSample(false), WithRepetitionPenalty(1.0))
+		if err != nil {
+			t.Fatalf("CUDA Engine on mixed quant GGUF: %v", err)
+		}
+		if len(geo) != len(goTok) {
+			t.Fatalf("CUDA Engine output len=%d want %d", len(geo), len(goTok))
+		}
+		for i := range goTok {
+			if goTok[i] != geo[i] {
+				t.Fatalf("CUDA Engine mismatch at %d: %v vs %v", i, goTok[i], geo[i])
+			}
+		}
+		gpuEng.Close()
 	}
 }
 
@@ -1117,6 +1307,258 @@ func TestGGUFSPMTokenizerFromMetadata(t *testing.T) {
 	}
 	if d := tok.Decode([]int{1, 6}, WithSkipSpecialTokens(true)); d != "hi" {
 		t.Errorf("Decode skip special = %q", d)
+	}
+}
+
+func TestGGUFPreTokenizerPresets(t *testing.T) {
+	enc := func(s string) string {
+		var sb strings.Builder
+		for i := 0; i < len(s); i++ {
+			sb.WriteRune(byteLevelEncodeTable[s[i]])
+		}
+		return sb.String()
+	}
+	seen := map[string]bool{}
+	var tokens []string
+	for _, r := range "helo 12345!" {
+		tok := enc(string(r))
+		if !seen[tok] {
+			seen[tok] = true
+			tokens = append(tokens, tok)
+		}
+	}
+	bosID := len(tokens)
+	tokens = append(tokens, "<|bos|>")
+	types := make([]int32, len(tokens))
+	for i := range types {
+		types[i] = 1
+	}
+	types[bosID] = 3
+	cases := []struct {
+		name       string
+		arch       string
+		pre        string
+		wantPieces []string
+		wantBOS    bool
+	}{
+		{
+			name: "olmo2-dbrx", arch: "olmo2", pre: "dbrx",
+			wantPieces: []string{enc("hello"), "Ġ", "123", "45"},
+		},
+		{
+			name: "granite-refact", arch: "granite", pre: "refact",
+			wantPieces: []string{enc("hello"), enc(" 12345")},
+		},
+		{
+			name: "smollm3-smaug", arch: "smollm3", pre: "smaug-bpe",
+			wantPieces: []string{enc("hello"), "Ġ", "123", "45"},
+		},
+		{
+			name: "llama-bpe-default-bos", arch: "llama", pre: "llama-bpe",
+			wantPieces: []string{enc("hello"), "Ġ", "123", "45"}, wantBOS: true,
+		},
+	}
+	assertPieces := func(got []string, want []string) bool {
+		if len(got) != len(want) {
+			return false
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				return false
+			}
+		}
+		return true
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kvs := []testGGUFKV{
+				{"general.architecture", tc.arch},
+				{"tokenizer.ggml.model", "gpt2"},
+				{"tokenizer.ggml.pre", tc.pre},
+				{"tokenizer.ggml.tokens", tokens},
+				{"tokenizer.ggml.token_type", types},
+				{"tokenizer.ggml.merges", []string{}},
+				{"tokenizer.ggml.bos_token_id", uint32(bosID)},
+			}
+			path := writeTestGGUF(t, kvs, nil)
+			tok, err := loadGGUFTokenizerFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pieces := tok.preTokenizer.preTokenize("hello 12345", true)
+			if !assertPieces(pieces, tc.wantPieces) {
+				t.Errorf("preTokenize(hello 12345) = %v, want %v", pieces, tc.wantPieces)
+			}
+			ids := tok.Encode("hello", WithAddSpecialTokens(true))
+			hasBOS := len(ids) > 0 && ids[0] == bosID
+			if hasBOS != tc.wantBOS {
+				t.Errorf("BOS=%v for ids %v, want BOS=%v", hasBOS, ids, tc.wantBOS)
+			}
+		})
+	}
+}
+
+func TestGGUFSyntheticNewFamilies(t *testing.T) {
+	const hidden, inter, vocab = 256, 256, 128
+	const layers, heads, kvHeads, headDim = 4, 4, 2, 64
+	qDim, kvDim := heads*headDim, kvHeads*headDim
+	for _, family := range []string{"olmo2", "granite", "smollm3"} {
+		t.Run(family, func(t *testing.T) {
+			tensors := []testGGUFTensor{
+				{name: "token_embd.weight", shape: []int{vocab, hidden}, dtype: dtypeQ8_0},
+				{name: "output_norm.weight", shape: []int{hidden}, dtype: dtypeF32},
+			}
+			if family == "olmo2" {
+				tensors = append(tensors, testGGUFTensor{name: "output.weight", shape: []int{vocab, hidden}, dtype: dtypeQ4_K})
+			}
+			for i := 0; i < layers; i++ {
+				p := "blk." + itoa(i) + "."
+				if family == "olmo2" {
+					tensors = append(tensors,
+						testGGUFTensor{name: p + "attn_q_norm.weight", shape: []int{qDim}, dtype: dtypeF32},
+						testGGUFTensor{name: p + "attn_k_norm.weight", shape: []int{kvDim}, dtype: dtypeF32},
+						testGGUFTensor{name: p + "post_attention_norm.weight", shape: []int{hidden}, dtype: dtypeF32},
+						testGGUFTensor{name: p + "post_ffw_norm.weight", shape: []int{hidden}, dtype: dtypeF32},
+					)
+				} else {
+					tensors = append(tensors,
+						testGGUFTensor{name: p + "attn_norm.weight", shape: []int{hidden}, dtype: dtypeF32},
+						testGGUFTensor{name: p + "ffn_norm.weight", shape: []int{hidden}, dtype: dtypeF32},
+					)
+				}
+				tensors = append(tensors,
+					testGGUFTensor{name: p + "attn_q.weight", shape: []int{qDim, hidden}, dtype: dtypeQ4_K},
+					testGGUFTensor{name: p + "attn_k.weight", shape: []int{kvDim, hidden}, dtype: dtypeQ5_K},
+					testGGUFTensor{name: p + "attn_v.weight", shape: []int{kvDim, hidden}, dtype: dtypeQ4_K},
+					testGGUFTensor{name: p + "attn_output.weight", shape: []int{hidden, qDim}, dtype: dtypeQ4_K},
+					testGGUFTensor{name: p + "ffn_gate.weight", shape: []int{inter, hidden}, dtype: dtypeQ4_K},
+					testGGUFTensor{name: p + "ffn_up.weight", shape: []int{inter, hidden}, dtype: dtypeQ4_K},
+					testGGUFTensor{name: p + "ffn_down.weight", shape: []int{hidden, inter}, dtype: dtypeQ4_K},
+				)
+			}
+			ropeBase := float32(10000)
+			if family == "olmo2" {
+				ropeBase = 500000
+			} else {
+				ropeBase = 5000000
+			}
+			kvs := []testGGUFKV{
+				{"general.architecture", family},
+				{family + ".block_count", uint32(layers)},
+				{family + ".context_length", uint32(64)},
+				{family + ".embedding_length", uint32(hidden)},
+				{family + ".feed_forward_length", uint32(inter)},
+				{family + ".attention.head_count", uint32(heads)},
+				{family + ".attention.head_count_kv", uint32(kvHeads)},
+				{family + ".rope.freq_base", ropeBase},
+				{family + ".attention.layer_norm_rms_epsilon", float32(1e-5)},
+				{"tokenizer.ggml.eos_token_id", uint32(2)},
+			}
+			switch family {
+			case "granite":
+				kvs = append(kvs,
+					testGGUFKV{"granite.rope.dimension_count", uint32(headDim)},
+					testGGUFKV{"granite.attention.scale", float32(0.015625)},
+					testGGUFKV{"granite.embedding_scale", float32(12)},
+					testGGUFKV{"granite.residual_scale", float32(0.22)},
+					testGGUFKV{"granite.logit_scale", float32(8)},
+				)
+			case "smollm3":
+				kvs = append(kvs, testGGUFKV{"smollm3.rope.dimension_count", uint32(headDim)})
+			}
+			path := writeTestGGUF(t, kvs, tensors)
+			cpu, err := LoadModel(path)
+			if err != nil {
+				t.Fatalf("load %s GGUF: %v", family, err)
+			}
+			defer cpu.Close()
+			if cpu.ModelType() != family {
+				t.Fatalf("ModelType = %q, want %q", cpu.ModelType(), family)
+			}
+			if family == "smollm3" {
+				if len(cpu.cfg.UseRopeLayers) != layers {
+					t.Fatalf("smollm3 UseRopeLayers = %v", cpu.cfg.UseRopeLayers)
+				}
+				for i := 0; i < layers; i++ {
+					want := (i+1)%4 != 0
+					if cpu.cfg.UseRopeLayers[i] != want {
+						t.Errorf("smollm3 layer %d UseRope=%v want %v", i, cpu.cfg.UseRopeLayers[i], want)
+					}
+				}
+			}
+			ids := []int{1, 5, 17, 33, 2, 7}
+			cl := modelLogits(t, cpu, ids)
+			for i, v := range cl {
+				if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+					t.Fatalf("CPU logit %d is not finite: %v", i, v)
+				}
+			}
+			co, err := cpu.Generate(ids, WithMaxNewTokens(4), WithDoSample(false), WithRepetitionPenalty(1.0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cpuEng, err := cpu.NewEngine(WithMaxBatchSize(2), WithKVPageSize(4), WithMaxKVBlocks(64))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cpuEng.Close()
+			ceo, err := cpuEng.Generate(ids, WithMaxNewTokens(4), WithDoSample(false), WithRepetitionPenalty(1.0))
+			if err != nil {
+				t.Fatalf("CPU engine: %v", err)
+			}
+			if len(ceo) != len(co) {
+				t.Fatalf("CPU engine len=%d want %d", len(ceo), len(co))
+			}
+			for i := range co {
+				if co[i] != ceo[i] {
+					t.Fatalf("CPU engine token %d = %d, want %d", i, ceo[i], co[i])
+				}
+			}
+			if len(AvailableDevices()) > 0 {
+				gpu, err := LoadModel(path, WithDevice("cuda"))
+				if err != nil {
+					t.Fatalf("load %s CUDA GGUF: %v", family, err)
+				}
+				defer gpu.Close()
+				gl := modelLogits(t, gpu, ids)
+				md, at := maxAbsDiff(cl, gl)
+				var mx float64
+				for _, v := range cl {
+					if a := math.Abs(float64(v)); a > mx {
+						mx = a
+					}
+				}
+				if md > 2e-3*(1+mx) {
+					t.Fatalf("%s CPU/CUDA logits differ: max diff %v at %d (max abs %v)", family, md, at, mx)
+				}
+				goTok, err := gpu.Generate(ids, WithMaxNewTokens(4), WithDoSample(false), WithRepetitionPenalty(1.0))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(goTok) != len(co) {
+					t.Fatalf("CUDA generate len=%d want %d", len(goTok), len(co))
+				}
+				for i := range co {
+					if co[i] != goTok[i] {
+						t.Fatalf("CPU/CUDA generate mismatch at %d: %v vs %v", i, co[i], goTok[i])
+					}
+				}
+				gpuEng, err := gpu.NewEngine(WithMaxBatchSize(2), WithKVPageSize(4), WithMaxKVBlocks(64))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer gpuEng.Close()
+				geo, err := gpuEng.Generate(ids, WithMaxNewTokens(4), WithDoSample(false), WithRepetitionPenalty(1.0))
+				if err != nil {
+					t.Fatalf("CUDA engine: %v", err)
+				}
+				for i := range goTok {
+					if goTok[i] != geo[i] {
+						t.Fatalf("CUDA engine mismatch at %d: %v vs %v", i, goTok[i], geo[i])
+					}
+				}
+			}
+		})
 	}
 }
 

@@ -27,6 +27,12 @@ func ggufArchitecture(arch string) (family, hfArch string, ok bool) {
 		return "mistral", "MistralForCausalLM", true
 	case "phi3":
 		return "phi3", "Phi3ForCausalLM", true
+	case "olmo2":
+		return "olmo2", "Olmo2ForCausalLM", true
+	case "granite":
+		return "granite", "GraniteForCausalLM", true
+	case "smollm3":
+		return "smollm3", "SmolLM3ForCausalLM", true
 	}
 	return "", "", false
 }
@@ -54,7 +60,7 @@ func modelConfigFromGGUF(g *ggufFile) (*modelConfig, error) {
 	}
 	family, hfArch, ok := ggufArchitecture(arch)
 	if !ok {
-		return nil, fmt.Errorf("unsupported GGUF architecture %q (supported: qwen2, llama, qwen3, gemma2, gemma3, mistral, phi3)", arch)
+		return nil, fmt.Errorf("unsupported GGUF architecture %q (supported: qwen2, llama, qwen3, gemma2, gemma3, mistral, phi3, olmo2, granite, smollm3)", arch)
 	}
 	if arch == "llama" {
 		// llama.cpp stores Mistral/Ministral checkpoints under the "llama"
@@ -80,6 +86,9 @@ func modelConfigFromGGUF(g *ggufFile) (*modelConfig, error) {
 		RopeLocalBaseFreq:   10000,
 		PartialRotaryFactor: 1.0,
 		HiddenAct:           "silu",
+		EmbeddingMultiplier: 1,
+		ResidualMultiplier:  1,
+		LogitsScaling:       1,
 	}
 	if family == "gemma2" || family == "gemma3" {
 		c.HiddenAct = "gelu_pytorch_tanh"
@@ -174,6 +183,36 @@ func modelConfigFromGGUF(g *ggufFile) (*modelConfig, error) {
 	}
 	if v, ok := g.getFloat(arch + ".attention.scale"); ok && v > 0 && c.QueryPreAttnScalar == 0 {
 		c.QueryPreAttnScalar = 1 / (v * v)
+	}
+	if family == "granite" {
+		if v, ok := g.getFloat("granite.embedding_scale"); ok && v > 0 {
+			c.EmbeddingMultiplier = v
+		} else if v, ok := g.getFloat("granite.embedding_multiplier"); ok && v > 0 {
+			c.EmbeddingMultiplier = v
+		}
+		if v, ok := g.getFloat("granite.residual_scale"); ok && v > 0 {
+			c.ResidualMultiplier = v
+		} else if v, ok := g.getFloat("granite.residual_multiplier"); ok && v > 0 {
+			c.ResidualMultiplier = v
+		}
+		if v, ok := g.getFloat("granite.attention.scale"); ok && v > 0 {
+			c.AttentionMultiplier = v
+		} else if v, ok := g.getFloat("granite.attention_multiplier"); ok && v > 0 {
+			c.AttentionMultiplier = v
+		}
+		if v, ok := g.getFloat("granite.logit_scale"); ok && v > 0 {
+			c.LogitsScaling = v
+		} else if v, ok := g.getFloat("granite.logits_scaling"); ok && v > 0 {
+			c.LogitsScaling = v
+		}
+	}
+	if family == "smollm3" {
+		// SmolLM3 GGUF does not carry an explicit no_rope_layers array; the
+		// architecture uses the default pattern (NoPE every 4th layer).
+		c.UseRopeLayers = make([]bool, c.NumLayers)
+		for i := range c.UseRopeLayers {
+			c.UseRopeLayers[i] = (i+1)%4 != 0
+		}
 	}
 
 	// Weight tying: output.weight is omitted for tied-embedding checkpoints.
@@ -457,11 +496,12 @@ func weightStoreFromGGUF(g *ggufFile, cfg *modelConfig) (*weightStore, error) {
 		if _, dup := ws.tensors[canon]; dup {
 			return nil, fmt.Errorf("duplicate canonical weight %q (from GGUF tensor %q)", canon, name)
 		}
-		// llama.cpp permutes Llama Q/K projection rows into its own RoPE pair
-		// layout. Undo that permutation for the HF-style half-split RoPE used
-		// by our dense and CUDA backends. The permutation only reorders rows,
-		// so quantized row blocks stay intact.
-		if arch == "llama" && len(t.shape) == 2 &&
+		// llama.cpp permutes Q/K projection rows for architectures that use
+		// its NORM RoPE layout (Llama/Mistral under "llama", Granite and
+		// SmolLM3). Undo that permutation for the HF-style half-split RoPE
+		// used by our dense and CUDA backends. The permutation only reorders
+		// rows, so quantized row blocks stay intact.
+		if ggufPermutesQKRows(arch) && len(t.shape) == 2 &&
 			(strings.HasSuffix(name, ".attn_q.weight") || strings.HasSuffix(name, ".attn_k.weight")) {
 			nHeads := cfg.NumHeads
 			if strings.HasSuffix(name, ".attn_k.weight") {
@@ -478,6 +518,17 @@ func weightStoreFromGGUF(g *ggufFile, cfg *modelConfig) (*weightStore, error) {
 		ws.tensors[canon] = t
 	}
 	return ws, nil
+}
+
+// ggufPermutesQKRows reports whether the GGUF converter stores Q/K projection
+// rows in llama.cpp's interleaved NORM RoPE layout (as opposed to the HF
+// half-split NEOX layout used by Qwen, Phi, Gemma and OLMo 2).
+func ggufPermutesQKRows(arch string) bool {
+	switch arch {
+	case "llama", "granite", "smollm3":
+		return true
+	}
+	return false
 }
 
 // llamaReverseRowPermutation maps logical (HF layout) rows to source (GGUF

@@ -365,6 +365,27 @@ func mulInPlace(dst, a, b []float32) {
 	}
 }
 
+func addScaledInPlace(dst, a []float32, scale float32) {
+	if scale == 1 {
+		for i := range dst {
+			dst[i] += a[i]
+		}
+		return
+	}
+	for i := range dst {
+		dst[i] += a[i] * scale
+	}
+}
+
+func scaleInPlace(a []float32, scale float32) {
+	if scale == 1 {
+		return
+	}
+	for i := range a {
+		a[i] *= scale
+	}
+}
+
 func addInPlace(dst, a []float32) {
 	for i := range dst {
 		dst[i] += a[i]

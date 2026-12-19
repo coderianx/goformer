@@ -240,8 +240,10 @@ func (e *binaryExpr) eval(ctx *evalContext) (any, error) {
 				return nil, fmt.Errorf("'in <map>' requires string as left operand")
 			}
 			_, found = rx[key]
-		case undefinedValue:
-			return nil, fmt.Errorf("%s is undefined", rx.name)
+		case undefinedValue, nil:
+			// Jinja treats membership tests against undefined values as false
+			// (templates such as Granite's guard optional "controls" this way).
+			found = false
 		default:
 			return nil, fmt.Errorf("value of type %T is not a container", r)
 		}
@@ -279,6 +281,8 @@ func (e *binaryExpr) eval(ctx *evalContext) (any, error) {
 			}
 		}
 		return nil, fmt.Errorf("cannot compare %v %s %v", l, e.op, r)
+	case "~":
+		return toOutputString(l) + toOutputString(r), nil
 	case "+":
 		if ls, ok := l.(string); ok {
 			rs, ok2 := r.(string)

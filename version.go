@@ -3,4 +3,4 @@
 package goformer
 
 // Version is the library version reported in HTTP user agents.
-const Version = "0.4.0"
+const Version = "0.5.0"

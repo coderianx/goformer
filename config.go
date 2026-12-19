@@ -153,6 +153,11 @@ type rawModelConfig struct {
 	AttnLogitSoftcapping  *float64        `json:"attn_logit_softcapping"`
 	FinalLogitSoftcapping *float64        `json:"final_logit_softcapping"`
 	QueryPreAttnScalar    *float64        `json:"query_pre_attn_scalar"`
+	EmbeddingMultiplier   *float64        `json:"embedding_multiplier"`
+	ResidualMultiplier    *float64        `json:"residual_multiplier"`
+	AttentionMultiplier   *float64        `json:"attention_multiplier"`
+	LogitsScaling         *float64        `json:"logits_scaling"`
+	NoRopeLayers          []int           `json:"no_rope_layers"`
 	BosTokenID            intOrSlice      `json:"bos_token_id"`
 	EosTokenID            intOrSlice      `json:"eos_token_id"`
 	PadTokenID            intOrSlice      `json:"pad_token_id"`
@@ -163,7 +168,7 @@ type rawModelConfig struct {
 // architectures.
 type modelConfig struct {
 	Architecture         string
-	ModelType            string // qwen2, llama, qwen3, gemma2, gemma3, mistral, phi3
+	ModelType            string // registered family name (qwen2, llama, ..., olmo2, granite, smollm3)
 	HiddenSize           int
 	IntermediateSize     int
 	NumLayers            int
@@ -187,7 +192,12 @@ type modelConfig struct {
 	AttnLogitSoftcap     float64
 	FinalLogitSoftcap    float64
 	QueryPreAttnScalar   float64
-	NormStoredWithOne    bool // GGUF Gemma norms already have +1 baked into the weight
+	EmbeddingMultiplier  float64
+	ResidualMultiplier   float64
+	AttentionMultiplier  float64 // Granite attention score scale; 0 = default 1/sqrt(head_dim)
+	LogitsScaling        float64
+	UseRopeLayers        []bool // per-layer RoPE enable flags (SmolLM3 no_rope_layers); nil = all layers
+	NormStoredWithOne    bool   // GGUF Gemma norms already have +1 baked into the weight
 	EosTokenIDs          []int
 	BosTokenIDs          []int
 	PadTokenIDs          []int
@@ -242,6 +252,12 @@ func parseModelConfig(data []byte) (*modelConfig, error) {
 		family = "mistral"
 	case "Phi3ForCausalLM":
 		family = "phi3"
+	case "Olmo2ForCausalLM":
+		family = "olmo2"
+	case "GraniteForCausalLM":
+		family = "granite"
+	case "SmolLM3ForCausalLM":
+		family = "smollm3"
 	}
 	if family == "" {
 		switch raw.ModelType {
@@ -259,6 +275,12 @@ func parseModelConfig(data []byte) (*modelConfig, error) {
 			family = "mistral"
 		case "phi3":
 			family = "phi3"
+		case "olmo2":
+			family = "olmo2"
+		case "granite":
+			family = "granite"
+		case "smollm3":
+			family = "smollm3"
 		}
 	}
 	if family == "" {
@@ -284,6 +306,9 @@ func parseModelConfig(data []byte) (*modelConfig, error) {
 		SlidingWindow:       0,
 		TieWordEmbeddings:   true,
 		HiddenAct:           "silu",
+		EmbeddingMultiplier: 1,
+		ResidualMultiplier:  1,
+		LogitsScaling:       1,
 	}
 	if raw.NumKeyValueHeads != nil {
 		c.NumKVHeads = *raw.NumKeyValueHeads
@@ -355,6 +380,33 @@ func parseModelConfig(data []byte) (*modelConfig, error) {
 		c.QueryPreAttnScalar = *raw.QueryPreAttnScalar
 	} else {
 		c.QueryPreAttnScalar = float64(c.HeadDim)
+	}
+	if raw.EmbeddingMultiplier != nil && *raw.EmbeddingMultiplier > 0 {
+		c.EmbeddingMultiplier = *raw.EmbeddingMultiplier
+	}
+	if raw.ResidualMultiplier != nil && *raw.ResidualMultiplier > 0 {
+		c.ResidualMultiplier = *raw.ResidualMultiplier
+	}
+	if raw.AttentionMultiplier != nil && *raw.AttentionMultiplier > 0 {
+		c.AttentionMultiplier = *raw.AttentionMultiplier
+	}
+	if raw.LogitsScaling != nil && *raw.LogitsScaling > 0 {
+		c.LogitsScaling = *raw.LogitsScaling
+	}
+	if len(raw.NoRopeLayers) > 0 {
+		if len(raw.NoRopeLayers) != c.NumLayers {
+			return nil, fmt.Errorf("invalid model config: no_rope_layers has %d entries, want num_hidden_layers=%d", len(raw.NoRopeLayers), c.NumLayers)
+		}
+		c.UseRopeLayers = make([]bool, len(raw.NoRopeLayers))
+		for i, v := range raw.NoRopeLayers {
+			c.UseRopeLayers[i] = v != 0
+		}
+	} else if family == "smollm3" {
+		// SmolLM3 defaults to a NoPE layer every 4th layer.
+		c.UseRopeLayers = make([]bool, c.NumLayers)
+		for i := range c.UseRopeLayers {
+			c.UseRopeLayers[i] = (i+1)%4 != 0
+		}
 	}
 	// Qwen2's attention implementation always uses bias on q/k/v projections.
 	if family == "qwen2" {

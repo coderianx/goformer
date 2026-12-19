@@ -27,6 +27,7 @@ type ggufPreConfig struct {
 	splitInvert   bool
 	splitBehavior string // "Isolated" or "Removed"
 	byteLevel     bool
+	gpt2Old       bool // legacy ByteLevel(use_regex=true) GPT-2 regex
 	defaultAddBOS bool
 }
 
@@ -45,6 +46,31 @@ func ggufPreTokenizerConfig(pre string, arch string, vocabLen int) (ggufPreConfi
 			splitBehavior: "Isolated",
 			byteLevel:     true,
 			defaultAddBOS: true,
+		}, nil
+	case "dbrx", "olmo2":
+		// OLMo 2 is exported with the DBRX pre-tokenizer label, which uses
+		// the Llama-3 regex with the matches kept (Split invert + Removed).
+		return ggufPreConfig{
+			regex:         ggufLlama3Pattern,
+			splitInvert:   true,
+			splitBehavior: "Removed",
+			byteLevel:     true,
+		}, nil
+	case "smaug-bpe", "smollm3":
+		// SmolLM3's tokenizer is a Llama-3-style Split + ByteLevel tokenizer
+		// without an automatically prepended BOS token.
+		return ggufPreConfig{
+			regex:         ggufLlama3Pattern,
+			splitBehavior: "Isolated",
+			byteLevel:     true,
+		}, nil
+	case "refact", "gpt-2", "gpt2":
+		// Granite's tokenizer.json uses the legacy ByteLevel pre-tokenizer
+		// with use_regex=true (the original GPT-2 pattern).
+		return ggufPreConfig{
+			gpt2Old:       true,
+			byteLevel:     true,
+			defaultAddBOS: false,
 		}, nil
 	case "phi-4", "phi4", "phi-4-mini", "phi4-mini", "gpt-4o", "gpt4o":
 		// Phi-4 (100k vocab) uses the GPT-2/Llama-3 regex, while Phi-4-mini
@@ -67,6 +93,12 @@ func ggufPreTokenizerConfig(pre string, arch string, vocabLen int) (ggufPreConfi
 			return ggufPreConfig{normalizerNFC: true, regex: ggufQwen2Pattern, splitBehavior: "Isolated", byteLevel: true}, nil
 		case "llama":
 			return ggufPreConfig{regex: ggufLlama3Pattern, splitBehavior: "Isolated", byteLevel: true, defaultAddBOS: true}, nil
+		case "olmo2":
+			return ggufPreConfig{regex: ggufLlama3Pattern, splitInvert: true, splitBehavior: "Removed", byteLevel: true}, nil
+		case "granite":
+			return ggufPreConfig{gpt2Old: true, byteLevel: true}, nil
+		case "smollm3":
+			return ggufPreConfig{regex: ggufLlama3Pattern, splitBehavior: "Isolated", byteLevel: true}, nil
 		}
 	}
 	return ggufPreConfig{}, fmt.Errorf("unsupported GGUF tokenizer pre-tokenizer %q; place a tokenizer.json next to the GGUF file or load the tokenizer from the original repository", pre)
@@ -196,7 +228,10 @@ func gpt2TokenizerFromGGUF(g *ggufFile) (*Tokenizer, error) {
 	if pcfg.normalizerNFC {
 		t.normalizer = normalizerFunc(func(s string) string { return norm.NFC.String(s) })
 	}
-	if pcfg.regex != "" {
+	if pcfg.gpt2Old {
+		t.preTokenizer = &byteLevelPreTokenizer{addPrefixSpace: false, useRegex: true}
+		t.decoder = decoderFunc(func(tok string) []byte { return byteLevelDecodeToken(tok) })
+	} else if pcfg.regex != "" {
 		pat, err := compileGGUFRegex(pcfg.regex)
 		if err != nil {
 			return nil, fmt.Errorf("compile GGUF pre-tokenizer regex: %w", err)

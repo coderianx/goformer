@@ -99,6 +99,24 @@ func TestChatTemplateRendering(t *testing.T) {
 			msgs:     msgs,
 			want:     "False",
 		},
+		{
+			name:     "tilde concatenation",
+			template: `{{ "Today: " ~ 2026 ~ "!" }}|{{ missing ~ "x" }}|{{ "a" + "b" }}`,
+			msgs:     msgs,
+			want:     "Today: 2026!|x|ab",
+		},
+		{
+			name:     "generation markers",
+			template: `A{% generation %}B{{ messages[0].content }}{% endgeneration %}C`,
+			msgs:     msgs,
+			want:     "ABaC",
+		},
+		{
+			name:     "undefined membership",
+			template: `{{ "x" in missing }}|{{ "x" not in missing }}|{{ "role" in messages[0] }}`,
+			msgs:     msgs,
+			want:     "False|True|True",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
