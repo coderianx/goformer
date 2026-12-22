@@ -1,6 +1,7 @@
 package goformer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -24,6 +25,15 @@ type generateParams struct {
 	seed              *int64
 	onToken           func(tokenID int) bool
 	stream            func(text string) bool
+	ctx               context.Context
+	priority          int
+}
+
+func contextOrBackground(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
 }
 
 // WithMaxNewTokens sets the maximum number of tokens to generate.
@@ -76,6 +86,21 @@ func WithOnToken(fn func(tokenID int) bool) GenerateOption {
 // generated. It is used by Chat. Returning false stops generation.
 func WithStream(fn func(text string) bool) GenerateOption {
 	return func(p *generateParams) { p.stream = fn }
+}
+
+// WithContext attaches a context to Generate, Chat, GenerateBatch and the
+// Engine variants. Canceling the context stops generation at the next token
+// boundary (or removes a queued Engine request) and returns the context's
+// error. A nil context is treated as context.Background().
+func WithContext(ctx context.Context) GenerateOption {
+	return func(p *generateParams) { p.ctx = ctx }
+}
+
+// WithPriority sets the scheduling priority for Engine requests. Higher
+// values are admitted first; requests with equal priority are served in FIFO
+// order. It has no effect on CausalLM.Generate and CausalLM.Chat.
+func WithPriority(priority int) GenerateOption {
+	return func(p *generateParams) { p.priority = priority }
 }
 
 type genSettings struct {
@@ -137,9 +162,20 @@ func (m *CausalLM) Generate(inputIDs []int, opts ...GenerateOption) ([]int, erro
 	return m.generate(inputIDs, params)
 }
 
+// GenerateContext runs Generate with a context. It is equivalent to calling
+// Generate with WithContext(ctx) appended to the options.
+func (m *CausalLM) GenerateContext(ctx context.Context, inputIDs []int, opts ...GenerateOption) ([]int, error) {
+	opts = append(opts[:len(opts):len(opts)], WithContext(ctx))
+	return m.Generate(inputIDs, opts...)
+}
+
 func (m *CausalLM) generate(inputIDs []int, params *generateParams) ([]int, error) {
 	if m == nil || m.model == nil || m.cfg == nil || m.weights == nil {
 		return nil, errors.New("goformer: model is not loaded or has been closed")
+	}
+	ctx := contextOrBackground(params.ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	s := m.resolveGenSettings(params)
 	maxPos := m.model.maxPosition()
@@ -168,6 +204,9 @@ func (m *CausalLM) generate(inputIDs []int, params *generateParams) ([]int, erro
 	if s.repetitionPenalty <= 0 {
 		s.repetitionPenalty = 1
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
 	st, err := m.model.newRunState(len(inputIDs) + newTokens)
 	if err != nil {
@@ -175,6 +214,9 @@ func (m *CausalLM) generate(inputIDs []int, params *generateParams) ([]int, erro
 	}
 	defer func() { _ = st.close() }()
 	if err := m.model.forwardTokens(inputIDs, 0, st); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	logits := make([]float32, vocab)
@@ -218,6 +260,9 @@ func (m *CausalLM) generate(inputIDs []int, params *generateParams) ([]int, erro
 
 	pos := len(inputIDs)
 	for i := 0; i < newTokens; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if s.repetitionPenalty != 1.0 {
 			applyRepetitionPenalty(logits, seen, float32(s.repetitionPenalty))
 		}
@@ -233,12 +278,18 @@ func (m *CausalLM) generate(inputIDs []int, params *generateParams) ([]int, erro
 				break
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if _, isEos := eosSet[tok]; isEos {
 			break
 		}
 		seen[tok] = struct{}{}
 		if i == newTokens-1 {
 			break
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		if ropeSwitchAt > 0 && !longRopeActive && pos >= ropeSwitchAt {
 			// The sequence grows past the original context length: rebuild the

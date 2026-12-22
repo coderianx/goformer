@@ -1,9 +1,11 @@
 package goformer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,9 +15,11 @@ import (
 type EngineOption func(*engineConfig)
 
 type engineConfig struct {
-	maxBatch    int
-	pageSize    int
-	maxKVBlocks int
+	maxBatch       int
+	pageSize       int
+	maxKVBlocks    int
+	maxQueue       int
+	requestTimeout time.Duration
 }
 
 const (
@@ -43,7 +47,30 @@ func WithMaxKVBlocks(n int) EngineOption {
 	return func(c *engineConfig) { c.maxKVBlocks = n }
 }
 
-var errEngineClosed = errors.New("goformer: engine is closed")
+// WithMaxQueueSize limits how many requests may wait in the Engine's pending
+// queue. Active sequences do not count. When the queue is full, new requests
+// fail immediately with ErrEngineQueueFull. A value of 0 (the default) means
+// the pending queue is unbounded.
+func WithMaxQueueSize(n int) EngineOption {
+	return func(c *engineConfig) { c.maxQueue = n }
+}
+
+// WithRequestTimeout sets a default timeout applied to every Engine request.
+// A shorter deadline on the caller's context still takes precedence. A value
+// of 0 (the default) disables the default timeout.
+func WithRequestTimeout(d time.Duration) EngineOption {
+	return func(c *engineConfig) { c.requestTimeout = d }
+}
+
+var (
+	// ErrEngineClosed is returned when a request is submitted to a closed
+	// Engine or fails because the Engine was closed while the request was
+	// outstanding.
+	ErrEngineClosed = errors.New("goformer: engine is closed")
+	// ErrEngineQueueFull is returned when the Engine's pending request queue
+	// is at capacity (see WithMaxQueueSize).
+	ErrEngineQueueFull = errors.New("goformer: engine request queue is full")
+)
 
 // Engine runs continuous batching over a paged KV cache. Multiple goroutines
 // may call Generate, Chat and GenerateBatch concurrently; a single scheduler
@@ -105,6 +132,12 @@ func NewEngine(model *CausalLM, opts ...EngineOption) (*Engine, error) {
 	if cfg.maxKVBlocks < 1 {
 		return nil, fmt.Errorf("goformer: max KV blocks must be at least 1, got %d", cfg.maxKVBlocks)
 	}
+	if cfg.maxQueue < 0 {
+		return nil, fmt.Errorf("goformer: max queue size must be at least 0, got %d", cfg.maxQueue)
+	}
+	if cfg.requestTimeout < 0 {
+		return nil, fmt.Errorf("goformer: request timeout must be at least 0, got %v", cfg.requestTimeout)
+	}
 	prefillChunk := pm.pagedPrefillChunk()
 	if prefillChunk < 1 {
 		prefillChunk = 1
@@ -147,6 +180,7 @@ type EngineStats struct {
 	MaxBatch        int
 	PageSize        int
 	MaxKVBlocks     int
+	MaxQueueSize    int
 	FreeKVBlocks    int
 	ActiveRequests  int
 	PendingRequests int
@@ -161,6 +195,7 @@ func (e *Engine) Stats() EngineStats {
 		MaxBatch:        e.cfg.maxBatch,
 		PageSize:        e.cfg.pageSize,
 		MaxKVBlocks:     e.cfg.maxKVBlocks,
+		MaxQueueSize:    e.cfg.maxQueue,
 		FreeKVBlocks:    int(e.freeBlocks.Load()),
 		ActiveRequests:  int(e.activeCount.Load()),
 		PendingRequests: int(e.pending.Load()),
@@ -206,6 +241,11 @@ type engineRequest struct {
 	maxNewTokens int
 	settings     genSettings
 	params       *generateParams
+	priority     int
+	ctx          context.Context    // caller context plus any engine request timeout
+	callerCtx    context.Context    // context supplied by the caller (used for prompt cancellation)
+	cancel       context.CancelFunc // cancels ctx when an engine timeout was applied
+	stopWake     func() bool        // unregisters the context AfterFunc wake hook
 	rng          *rand.Rand
 	scratch      sampleScratch
 	longRope     bool
@@ -214,6 +254,19 @@ type engineRequest struct {
 	eosSet       map[int]struct{}
 	logits       []float32
 	result       chan engineResult
+}
+
+// release stops the request's context wake hook and releases any timeout timer.
+// It is called exactly once when the request reaches a terminal state.
+func (r *engineRequest) release() {
+	if r.stopWake != nil {
+		r.stopWake()
+		r.stopWake = nil
+	}
+	if r.cancel != nil {
+		r.cancel()
+		r.cancel = nil
+	}
 }
 
 type engineResult struct {
@@ -257,10 +310,14 @@ func (e *Engine) buildRequest(inputIDs []int, params *generateParams) (*engineRe
 		return nil, errors.New("goformer: engine is not initialized or has been closed")
 	}
 	if e.isClosed() {
-		return nil, errEngineClosed
+		return nil, ErrEngineClosed
 	}
 	if params == nil {
 		params = &generateParams{}
+	}
+	callerCtx := contextOrBackground(params.ctx)
+	if err := callerCtx.Err(); err != nil {
+		return nil, err
 	}
 	s := e.m.resolveGenSettings(params)
 	maxPos := e.maxPos
@@ -309,11 +366,20 @@ func (e *Engine) buildRequest(inputIDs []int, params *generateParams) (*engineRe
 		seen[id] = struct{}{}
 	}
 	ids := append([]int(nil), inputIDs...)
+	reqCtx := callerCtx
+	var cancel context.CancelFunc
+	if e.cfg.requestTimeout > 0 {
+		reqCtx, cancel = context.WithTimeout(callerCtx, e.cfg.requestTimeout)
+	}
 	return &engineRequest{
 		ids:          ids,
 		maxNewTokens: newTokens,
 		settings:     s,
 		params:       params,
+		priority:     params.priority,
+		ctx:          reqCtx,
+		callerCtx:    callerCtx,
+		cancel:       cancel,
 		rng:          rng,
 		longRope:     e.ropeSwitchAt > 0 && len(inputIDs) > e.ropeSwitchAt,
 		seen:         seen,
@@ -326,8 +392,13 @@ func (e *Engine) enqueue(req *engineRequest) error {
 	e.mu.Lock()
 	if e.closed {
 		e.mu.Unlock()
-		return errEngineClosed
+		return ErrEngineClosed
 	}
+	if e.cfg.maxQueue > 0 && e.pending.Load() >= int64(e.cfg.maxQueue) {
+		e.mu.Unlock()
+		return ErrEngineQueueFull
+	}
+	req.stopWake = context.AfterFunc(req.ctx, e.wakeScheduler)
 	e.incoming = append(e.incoming, req)
 	e.pending.Add(1)
 	e.mu.Unlock()
@@ -341,13 +412,30 @@ func (e *Engine) generateParams(inputIDs []int, params *generateParams) ([]int, 
 		return nil, err
 	}
 	if err := e.enqueue(req); err != nil {
+		req.release()
 		return nil, err
 	}
-	res := <-req.result
-	if res.err != nil {
-		return nil, res.err
+	// Prefer an already-completed result over cancellation when both are ready.
+	select {
+	case res := <-req.result:
+		if res.err != nil {
+			return nil, res.err
+		}
+		return res.tokens, nil
+	default:
 	}
-	return res.tokens, nil
+	select {
+	case res := <-req.result:
+		if res.err != nil {
+			return nil, res.err
+		}
+		return res.tokens, nil
+	case <-req.callerCtx.Done():
+		// Return immediately; the scheduler removes the request and releases its
+		// KV pages at the next scheduling boundary.
+		e.wakeScheduler()
+		return nil, req.callerCtx.Err()
+	}
 }
 
 // Generate runs generation for inputIDs through the continuous-batching
@@ -364,11 +452,20 @@ func (e *Engine) Generate(inputIDs []int, opts ...GenerateOption) ([]int, error)
 	return e.generateParams(inputIDs, params)
 }
 
+// GenerateContext runs Generate with a context. It is equivalent to calling
+// Generate with WithContext(ctx) appended to the options.
+func (e *Engine) GenerateContext(ctx context.Context, inputIDs []int, opts ...GenerateOption) ([]int, error) {
+	opts = append(opts[:len(opts):len(opts)], WithContext(ctx))
+	return e.Generate(inputIDs, opts...)
+}
+
 // GenerateBatch runs multiple independent prompts through the Engine together
 // and returns their results in input order. All prompts share the same
 // generation options. If any request fails (for example because the KV cache
 // is exhausted), GenerateBatch waits for the other requests to finish and
-// returns that error.
+// returns that error. If the context is canceled, GenerateBatch returns the
+// context error promptly; remaining requests are canceled and cleaned up by
+// the scheduler.
 func (e *Engine) GenerateBatch(inputs [][]int, opts ...GenerateOption) ([][]int, error) {
 	if e == nil {
 		return nil, errors.New("goformer: engine is not initialized or has been closed")
@@ -376,16 +473,23 @@ func (e *Engine) GenerateBatch(inputs [][]int, opts ...GenerateOption) ([][]int,
 	if len(inputs) == 0 {
 		return nil, errors.New("goformer: GenerateBatch requires at least one input")
 	}
+	params := &generateParams{}
+	for _, o := range opts {
+		if o != nil {
+			o(params)
+		}
+	}
+	ctx := contextOrBackground(params.ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	reqs := make([]*engineRequest, len(inputs))
 	for i, input := range inputs {
-		params := &generateParams{}
-		for _, o := range opts {
-			if o != nil {
-				o(params)
-			}
-		}
 		req, err := e.buildRequest(input, params)
 		if err != nil {
+			for _, r := range reqs[:i] {
+				r.release()
+			}
 			return nil, fmt.Errorf("goformer: batch input %d: %w", i, err)
 		}
 		reqs[i] = req
@@ -399,16 +503,27 @@ func (e *Engine) GenerateBatch(inputs [][]int, opts ...GenerateOption) ([][]int,
 		}
 		accepted++
 	}
+	for i := accepted; i < len(reqs); i++ {
+		reqs[i].release()
+	}
 	out := make([][]int, len(inputs))
-	for i := 0; i < accepted; i++ {
-		res := <-reqs[i].result
-		if res.err != nil {
-			if firstErr == nil {
-				firstErr = res.err
+	canceled := false
+	for i := 0; i < accepted && !canceled; i++ {
+		select {
+		case res := <-reqs[i].result:
+			if res.err != nil {
+				if firstErr == nil {
+					firstErr = res.err
+				}
+				continue
 			}
-			continue
+			out[i] = res.tokens
+		case <-ctx.Done():
+			if firstErr == nil {
+				firstErr = ctx.Err()
+			}
+			canceled = true
 		}
-		out[i] = res.tokens
 	}
 	if firstErr != nil {
 		return nil, firstErr
@@ -416,9 +531,23 @@ func (e *Engine) GenerateBatch(inputs [][]int, opts ...GenerateOption) ([][]int,
 	return out, nil
 }
 
+// GenerateBatchContext runs GenerateBatch with a context. It is equivalent to
+// calling GenerateBatch with WithContext(ctx) appended to the options.
+func (e *Engine) GenerateBatchContext(ctx context.Context, inputs [][]int, opts ...GenerateOption) ([][]int, error) {
+	opts = append(opts[:len(opts):len(opts)], WithContext(ctx))
+	return e.GenerateBatch(inputs, opts...)
+}
+
 // Chat mirrors CausalLM.Chat using the Engine's continuous-batching scheduler.
 func (e *Engine) Chat(tokenizer *Tokenizer, messages []Message, opts ...ChatOption) (string, error) {
 	return chatWithGenerate(tokenizer, messages, opts, e.generateParams)
+}
+
+// ChatContext is Chat with a context. It is equivalent to calling Chat with
+// WithContext(ctx) appended to the options.
+func (e *Engine) ChatContext(ctx context.Context, tokenizer *Tokenizer, messages []Message, opts ...ChatOption) (string, error) {
+	opts = append(opts[:len(opts):len(opts)], WithContext(ctx))
+	return e.Chat(tokenizer, messages, opts...)
 }
 
 // admit reserves enough KV pages for a request's prompt and returns it ready
@@ -466,6 +595,7 @@ func (e *Engine) finishReq(req *engineRequest, pool *engineKVPool) {
 	}
 	req.pageTable = nil
 	e.activeCount.Add(-1)
+	req.release()
 	req.result <- engineResult{tokens: req.ids}
 }
 
@@ -475,6 +605,15 @@ func (e *Engine) failReq(req *engineRequest, pool *engineKVPool, err error) {
 	}
 	req.pageTable = nil
 	e.activeCount.Add(-1)
+	req.release()
+	req.result <- engineResult{err: err}
+}
+
+// finishWaiting completes a request that was never admitted to the active
+// batch, releasing its queue slot and waking its caller.
+func (e *Engine) finishWaiting(req *engineRequest, err error) {
+	e.pending.Add(-1)
+	req.release()
 	req.result <- engineResult{err: err}
 }
 
@@ -508,8 +647,7 @@ func (e *Engine) run() {
 		e.mu.Unlock()
 		if closing {
 			for _, req := range waiting {
-				e.pending.Add(-1)
-				req.result <- engineResult{err: errEngineClosed}
+				e.finishWaiting(req, ErrEngineClosed)
 			}
 			for _, req := range active {
 				for _, page := range req.pageTable {
@@ -517,40 +655,82 @@ func (e *Engine) run() {
 				}
 				req.pageTable = nil
 				e.activeCount.Add(-1)
-				req.result <- engineResult{err: errEngineClosed}
+				req.release()
+				req.result <- engineResult{err: ErrEngineClosed}
 			}
 			for _, req := range incoming {
-				e.pending.Add(-1)
-				req.result <- engineResult{err: errEngineClosed}
+				e.finishWaiting(req, ErrEngineClosed)
 			}
 			return
 		}
 		if len(incoming) > 0 {
 			waiting = append(waiting, incoming...)
+			// Higher priority first; equal priorities stay in FIFO order.
+			slices.SortStableFunc(waiting, func(a, b *engineRequest) int {
+				switch {
+				case a.priority > b.priority:
+					return -1
+				case a.priority < b.priority:
+					return 1
+				default:
+					return 0
+				}
+			})
 		}
-		for len(waiting) > 0 && len(active) < e.cfg.maxBatch {
-			req := waiting[0]
-			ok, err := e.admit(req, pool)
-			if err != nil {
-				waiting = waiting[1:]
-				e.pending.Add(-1)
-				req.result <- engineResult{err: err}
-				continue
-			}
-			if !ok {
-				if len(active) == 0 {
-					waiting = waiting[1:]
-					e.pending.Add(-1)
-					need := (len(req.ids) + e.cfg.pageSize - 1) / e.cfg.pageSize
-					req.result <- engineResult{err: fmt.Errorf("goformer: KV cache exhausted: prompt of %d tokens needs %d KV pages (page size %d) but only %d are free; increase WithMaxKVBlocks", len(req.ids), need, e.cfg.pageSize, len(pool.free))}
+		// Drop queued requests whose context is already done.
+		if len(waiting) > 0 {
+			kept := waiting[:0]
+			for _, req := range waiting {
+				if err := req.ctx.Err(); err != nil {
+					e.finishWaiting(req, err)
 					continue
 				}
-				break
+				kept = append(kept, req)
 			}
-			waiting = waiting[1:]
-			e.pending.Add(-1)
-			e.activeCount.Add(1)
-			active = append(active, req)
+			waiting = kept
+		}
+		// Cancel active sequences whose context is done before admitting more.
+		if len(active) > 0 {
+			kept := active[:0]
+			for _, req := range active {
+				if err := req.ctx.Err(); err != nil {
+					e.failReq(req, pool, err)
+					continue
+				}
+				kept = append(kept, req)
+			}
+			active = kept
+		}
+		// Admit waiting requests in priority order. A request that does not fit
+		// in the remaining KV pages is left queued so smaller later requests
+		// can still use free slots; when no sequence is active, an oversized
+		// prompt fails immediately instead of waiting forever.
+		if len(waiting) > 0 && len(active) < e.cfg.maxBatch {
+			kept := waiting[:0]
+			for _, req := range waiting {
+				if len(active) >= e.cfg.maxBatch {
+					kept = append(kept, req)
+					continue
+				}
+				ok, err := e.admit(req, pool)
+				if err != nil {
+					e.finishWaiting(req, err)
+					continue
+				}
+				if !ok {
+					if len(active) == 0 {
+						need := (len(req.ids) + e.cfg.pageSize - 1) / e.cfg.pageSize
+						e.finishWaiting(req, fmt.Errorf("goformer: KV cache exhausted: prompt of %d tokens needs %d KV pages (page size %d) but only %d are free; increase WithMaxKVBlocks", len(req.ids), need, e.cfg.pageSize, len(pool.free)))
+						continue
+					}
+					kept = append(kept, req)
+					continue
+				}
+				e.pending.Add(-1)
+				e.activeCount.Add(1)
+				active = append(active, req)
+			}
+			waiting = kept
 		}
 		if len(active) == 0 {
 			<-e.wake
@@ -564,6 +744,19 @@ func (e *Engine) run() {
 // sequences, samples the next token for sequences whose chunk completed, and
 // returns the sequences that are still active.
 func (e *Engine) runStep(active []*engineRequest, pool *engineKVPool) []*engineRequest {
+	// Drop sequences whose context was canceled since the last scheduler pass.
+	kept := active[:0]
+	for _, req := range active {
+		if err := req.ctx.Err(); err != nil {
+			e.failReq(req, pool, err)
+			continue
+		}
+		kept = append(kept, req)
+	}
+	active = kept
+	if len(active) == 0 {
+		return active
+	}
 	// LongRoPE models must rebuild the KV cache of a sequence when it crosses
 	// the original context boundary, switching all K/V entries to the long
 	// frequency factors.
@@ -672,6 +865,10 @@ func (e *Engine) runStep(active []*engineRequest, pool *engineKVPool) []*engineR
 			nextActive = append(nextActive, req)
 			continue
 		}
+		if err := req.ctx.Err(); err != nil {
+			e.failReq(req, pool, err)
+			continue
+		}
 		tok := e.sampleForReq(req)
 		req.ids = append(req.ids, tok)
 		req.generated++
@@ -680,6 +877,10 @@ func (e *Engine) runStep(active []*engineRequest, pool *engineKVPool) []*engineR
 			if !req.params.onToken(tok) {
 				stop = true
 			}
+		}
+		if err := req.ctx.Err(); err != nil {
+			e.failReq(req, pool, err)
+			continue
 		}
 		if !stop {
 			if _, isEOS := req.eosSet[tok]; isEOS {

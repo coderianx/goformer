@@ -56,6 +56,7 @@ model, err = goformer.AutoModelForCausalLM.FromPretrained("Qwen/Qwen2.5-0.5B-Ins
 - **Fast tokenizer**: `tokenizer.json` (BPE) support; byte-level (Qwen/Llama/Gemma/Phi-4/Phi-4-mini/Ministral/OLMo 2/Granite/SmolLM3), SentencePiece-style `Metaspace` with byte fallback and `Strip` decoding (Mistral/Phi-3/Phi-3.5), `Split` with `invert`/`Removed`, lookahead patterns through a pure-Go backtracking regex fallback, `Digits`, added/special tokens, BOS/EOS post-processors. For GGUF files without a sibling `tokenizer.json`, the tokenizer can be reconstructed from GGUF metadata (vocabulary, merges, token scores, token types, BOS/EOS, chat template) for GPT-2-style and SentencePiece-style BPE checkpoints, including the OLMo 2 (`dbrx`), Granite (`refact`) and SmolLM3 (`smaug-bpe`) pre-tokenizer presets.
 - **Jinja chat template engine**: dependency-free subset that matches the Qwen2.5, Qwen3, Llama 3.2, Gemma 2, Gemma 3, Mistral v0.3, Ministral, Phi-3, Phi-3.5, Phi-4, Phi-4-mini, OLMo 2, Granite and SmolLM3 templates, including `selectattr`/`rejectattr`, loop filters, `equalto` tests, `~` string concatenation, transparent `{% generation %}` markers and undefined-value handling.
 - **Generation options**: `max_new_tokens`, `temperature`, `top_p`, `top_k`, `repetition_penalty`, `do_sample`, `seed`, token callbacks and streaming text output.
+- **Cancellation, timeouts and backpressure**: `Generate`, `Chat` and `GenerateBatch` accept a `context.Context` (via `WithContext` or the `...Context` helpers) and return the context error when canceled. `Engine` supports a bounded pending queue (`WithMaxQueueSize` → `ErrEngineQueueFull`), per-request scheduling priority (`WithPriority`), default request timeouts (`WithRequestTimeout`) and releases KV pages cleanly when a request is canceled or times out.
 - **Memory friendly**: CPU weights are `mmap`-ed from disk without copying; quantized GGUF weights are consumed directly in their compressed block format on CPU and CUDA; the KV cache grows on demand on both backends.
 - **Concurrency-safe**: multiple `Generate`/`Chat` calls can run concurrently on the same model, on CPU or GPU (each call gets its own KV cache and CUDA stream), or share one batched `Engine` with a paged KV cache.
 
@@ -330,8 +331,16 @@ Decode figures are measured from short-prompt greedy generation after a warmup c
 | `WithSeed(seed)` | time-based | Deterministic seed for sampling. |
 | `WithOnToken(func(id int) bool)` | none | Called for every generated token; returning `false` stops generation. |
 | `WithStream(func(text string) bool)` | none | Called with decoded text pieces inside `Chat`; returning `false` stops generation. |
+| `WithContext(ctx)` | background | Cancels generation when `ctx` is done and returns `ctx.Err()`. `GenerateContext`, `ChatContext` and `GenerateBatchContext` are shorthand for appending this option. |
+| `WithPriority(p)` | `0` | Engine scheduling priority: higher values are admitted before lower ones (FIFO within equal priority). Ignored by `CausalLM.Generate`/`Chat`. |
 
-`Generate` returns the input tokens followed by the newly generated tokens (including EOS), matching `transformers`. Defaults are read from `generation_config.json` at load time; options you pass explicitly override those defaults.
+`Generate` returns the input tokens followed by the newly generated tokens (including EOS), matching `transformers`. Defaults are read from `generation_config.json` at load time; options you pass explicitly override those defaults. Context cancellation is cooperative: generation stops at the next token boundary, and a canceled Engine request stops at the next scheduler/token boundary (after an in-flight model forward step finishes).
+
+```go
+ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+answer, err := model.ChatContext(ctx, tokenizer, messages, goformer.WithMaxNewTokens(200))
+```
 
 ## Continuous Batching Engine (Paged KV Cache)
 
@@ -345,9 +354,11 @@ if err != nil {
 defer model.Close()
 
 engine, err := model.NewEngine(
-	goformer.WithMaxBatchSize(8),   // concurrent sequences (CUDA: up to 16)
-	goformer.WithKVPageSize(16),    // token positions per physical KV page
-	goformer.WithMaxKVBlocks(256),  // total physical pages shared by all requests
+	goformer.WithMaxBatchSize(8),         // concurrent sequences (CUDA: up to 16)
+	goformer.WithKVPageSize(16),          // token positions per physical KV page
+	goformer.WithMaxKVBlocks(256),        // total physical pages shared by all requests
+	goformer.WithMaxQueueSize(64),        // pending request limit; 0 = unbounded
+	goformer.WithRequestTimeout(2*time.Minute), // optional default per-request deadline
 )
 if err != nil {
 	log.Fatal(err)
@@ -365,17 +376,28 @@ answer, err := engine.Chat(tokenizer, messages,
 	goformer.WithMaxNewTokens(128),
 	goformer.WithStream(func(text string) bool { fmt.Print(text); return true }),
 )
+
+// Context-aware request with priority (higher runs first):
+ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+defer cancel()
+out, err = engine.GenerateContext(ctx, promptIDs,
+	goformer.WithMaxNewTokens(128),
+	goformer.WithPriority(10),
+)
 ```
 
-Multiple goroutines may call `Generate`, `Chat` and `GenerateBatch` on the same `Engine` concurrently. A single scheduler goroutine drains the request queue, admits sequences while batch slots and KV pages are available, prefills prompts in chunks, and then batches decode steps across all active sequences. Sequence state is stored in a block table (`[]int32` of physical page indices) per request; pages are allocated on demand as a sequence grows and returned to the shared pool as soon as it finishes, so memory is reused by later requests.
+Multiple goroutines may call `Generate`, `Chat`, `GenerateBatch` and their `...Context`/`WithContext` variants on the same `Engine` concurrently. A single scheduler goroutine drains the request queue, admits sequences while batch slots and KV pages are available, prefills prompts in chunks, and then batches decode steps across all active sequences. Sequence state is stored in a block table (`[]int32` of physical page indices) per request; pages are allocated on demand as a sequence grows and returned to the shared pool as soon as it finishes, so memory is reused by later requests.
 
-- `engine.Stats()` returns an `EngineStats` value with `MaxBatch`, `PageSize`, `MaxKVBlocks`, `FreeKVBlocks`, `ActiveRequests` and `PendingRequests`.
-- If a prompt cannot fit in the page pool (or no other active sequences exist to free pages), or a growing sequence needs another page when none are free, the request fails with an error containing `KV cache exhausted` and its pages are released. Increase `WithMaxKVBlocks` (or use a larger `WithKVPageSize`) to raise capacity.
+- **Cancellation and timeouts**: `GenerateContext`, `GenerateBatchContext` and `ChatContext` (or `WithContext(ctx)`) attach a context; `WithRequestTimeout(d)` adds a default per-request timeout (a shorter caller deadline still wins). Canceling a queued request removes it from the pending queue and returns `ctx.Err()`. Canceling an active request stops it at the next scheduler/token boundary, releases its KV pages and returns the context error; `GenerateBatch` returns the context error promptly after cancellation instead of waiting for canceled siblings. Canceled requests are cleaned up by the scheduler even if the caller has already returned.
+- **Backpressure**: `WithMaxQueueSize(n)` caps the number of pending (not yet active) requests. When the queue is full, `Generate`/`GenerateBatch` fail immediately with `ErrEngineQueueFull`. The default `0` keeps the pending queue unbounded.
+- **Priority**: `WithPriority(p)` orders queued requests; higher values are admitted first with FIFO order among equal priorities. Active sequences are not preempted. Admission skips a queued request that does not currently fit in free KV pages so smaller requests behind it can still be admitted.
+- `engine.Stats()` returns an `EngineStats` value with `MaxBatch`, `PageSize`, `MaxKVBlocks`, `MaxQueueSize`, `FreeKVBlocks`, `ActiveRequests` and `PendingRequests`.
+- Submitting a request to a closed Engine returns `ErrEngineClosed`. If a prompt cannot fit in the page pool (or no other active sequences exist to free pages), or a growing sequence needs another page when none are free, the request fails with an error containing `KV cache exhausted` and its pages are released. Increase `WithMaxKVBlocks` (or use a larger `WithKVPageSize`) to raise capacity.
 - LongRoPE models (Phi-3.5/Phi-4-mini) rebuild only the crossing sequence's paged KV cache at the `original_max_position_embeddings` boundary; other sequences in the same batch may stay on short-context RoPE frequencies, because RoPE cos/sin tables are prepared per batch item.
-- Generation options, EOS/max-token handling, repetition penalty, `WithOnToken`, `WithStream` and `Chat` template behavior match `CausalLM.Generate`/`Chat`. `GenerateBatch` returns results in input order and returns an error if any request fails (after waiting for the other requests to finish).
-- `WithOnToken`/`WithStream` callbacks run on the Engine's scheduler goroutine and must not call back into the Engine (`Generate`, `Chat`, `GenerateBatch`, `Close`); doing so would deadlock. They may call other goroutines or signal channels and return immediately; `Stats()` only reads atomic counters and is safe.
+- Generation options, EOS/max-token handling, repetition penalty, `WithOnToken`, `WithStream` and `Chat` template behavior match `CausalLM.Generate`/`Chat`. `GenerateBatch` results use options captured at call time and return in input order, and return an error if any request fails (after waiting for the other requests to finish, unless the context is canceled).
+- `WithOnToken`/`WithStream` callbacks run on the Engine's scheduler goroutine and must not call back into the Engine (`Generate`, `Chat`, `GenerateBatch`, `Close`); doing so would deadlock. They may call other goroutines or signal channels and return immediately; `Stats()` only reads atomic counters and is safe. Context cancellation signals wake the scheduler asynchronously, so a blocked callback delays cleanup until it returns.
 - The CUDA Engine processes up to 16 tokens per forward step (`WithMaxBatchSize` on CUDA is limited to 16; prompts longer than the prefill chunk are processed in multiple paged prefill chunks). CPU supports larger batches (subject to the KV page pool size and memory).
-- Call `engine.Close()` before `model.Close()`. Closing the Engine fails outstanding requests with `goformer: engine is closed` and frees its device/host KV cache.
+- Call `engine.Close()` before `model.Close()`. Closing the Engine fails outstanding requests with `ErrEngineClosed` and frees its device/host KV cache.
 
 ## Loading Options
 
@@ -433,7 +455,9 @@ defer model.Close()
 ```
 
 - `Generate(inputIDs []int, opts ...GenerateOption) ([]int, error)`
+- `GenerateContext(ctx context.Context, inputIDs []int, opts ...GenerateOption) ([]int, error)`
 - `Chat(tokenizer *Tokenizer, messages []Message, opts ...ChatOption) (string, error)`
+- `ChatContext(ctx context.Context, tokenizer *Tokenizer, messages []Message, opts ...ChatOption) (string, error)`
 - `Close() error` — releases the `mmap`-ed files and any GPU memory; do not use the model after closing it.
 - `ModelType() string`, `Device() string`, `VocabSize() int`, `MaxPosition() int`
 
@@ -447,11 +471,16 @@ defer engine.Close()
 ```
 
 - `Generate(inputIDs []int, opts ...GenerateOption) ([]int, error)`
+- `GenerateContext(ctx context.Context, inputIDs []int, opts ...GenerateOption) ([]int, error)`
 - `GenerateBatch(inputs [][]int, opts ...GenerateOption) ([][]int, error)` — returns one output per input in order, sharing the same options; returns an error if any request fails.
+- `GenerateBatchContext(ctx context.Context, inputs [][]int, opts ...GenerateOption) ([][]int, error)`
 - `Chat(tokenizer *Tokenizer, messages []Message, opts ...ChatOption) (string, error)`
-- `Stats() EngineStats` — `EngineStats{MaxBatch, PageSize, MaxKVBlocks, FreeKVBlocks, ActiveRequests, PendingRequests}`
+- `ChatContext(ctx context.Context, tokenizer *Tokenizer, messages []Message, opts ...ChatOption) (string, error)`
+- `Stats() EngineStats` — `EngineStats{MaxBatch, PageSize, MaxKVBlocks, MaxQueueSize, FreeKVBlocks, ActiveRequests, PendingRequests}`
 - `Close() error` — stops the scheduler and releases the paged KV cache (close before `model.Close()`).
-- Engine options: `WithMaxBatchSize(n)`, `WithKVPageSize(n)`, `WithMaxKVBlocks(n)`; defaults are `4` concurrent sequences, `16` tokens per page and `128` total pages.
+- Engine options: `WithMaxBatchSize(n)`, `WithKVPageSize(n)`, `WithMaxKVBlocks(n)`, `WithMaxQueueSize(n)`, `WithRequestTimeout(d)`; defaults are `4` concurrent sequences, `16` tokens per page, `128` total pages, unbounded pending queue and no default request timeout.
+- Request options: `WithContext(ctx)` and `WithPriority(p)` (plus all generation options).
+- Sentinel errors: `ErrEngineClosed`, `ErrEngineQueueFull`.
 
 `Engine` supports the same dense and Gemma families as `CausalLM`, on CPU and CUDA, including quantized GGUF weights.
 
@@ -475,6 +504,7 @@ defer engine.Close()
 - **Quantization formats**: GGUF `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K` (plus F32/F16/BF16) are supported. `Q2_K`, `Q3_K`, IQ*, TQ*, MXFP4, AWQ/GPTQ/MLX and in-place quantization/export are not implemented. CPU quantized decode is scalar Go and slower per token than the AVX2 bf16 path on small models; it mainly trades throughput for a much smaller memory footprint.
 - **CPU inference** is available everywhere but slower than GPU; single-token decode is bound by memory bandwidth.
 - **Per-call single sequence vs. Engine batching**: `CausalLM.Generate`/`Chat` process one sequence per call (multiple calls can still run concurrently, each with its own KV cache/stream). Use `Engine` for continuous batching of many sequences over a shared paged KV cache. On CUDA, an Engine batch can contain at most 16 tokens per forward step (`WithMaxBatchSize` up to 16); on CPU there is no fixed small cap beyond the page pool and memory.
+- Context cancellation is cooperative: it is observed at token boundaries in `Generate`/`Chat` and at scheduler/token boundaries in the `Engine`; an in-flight prefill or model forward step completes before cancellation takes effect. There is no way to interrupt a running CUDA kernel mid-step.
 - No tool calling, image/audio input or multimodal inference (Gemma 3 runs its text part only).
 - Chat templates support a commonly used subset of Jinja: `if/elif/else`, `for/else` (including loop filters such as `for x in items if cond`), `loop.*`, `set`, `namespace`, slicing, `~` string concatenation, transparent `{% generation %}`/`{% endgeneration %}` markers, common filters (`trim`, `length`, `tojson`, `default`, `join`, `selectattr`, `rejectattr`, ...), tests (`defined`, `string`, `iterable`, `mapping`, `none`, `equalto`/`eq`, `ne`, `in`, ...), `strftime_now` and `raise_exception`. Advanced Jinja features outside this subset (macros, imports) are not supported.
 - `Chat` works with text-only `Message` values; extra template variables can be passed with `WithTemplateVariable`.

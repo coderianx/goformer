@@ -1,6 +1,7 @@
 package goformer
 
 import (
+	"context"
 	"errors"
 	"strings"
 )
@@ -14,6 +15,13 @@ import (
 // (WithEnableThinking, WithTemplateVariable, ...).
 func (m *CausalLM) Chat(tokenizer *Tokenizer, messages []Message, opts ...ChatOption) (string, error) {
 	return chatWithGenerate(tokenizer, messages, opts, m.generate)
+}
+
+// ChatContext is Chat with a context. It is equivalent to calling Chat with
+// WithContext(ctx) appended to the options.
+func (m *CausalLM) ChatContext(ctx context.Context, tokenizer *Tokenizer, messages []Message, opts ...ChatOption) (string, error) {
+	opts = append(opts[:len(opts):len(opts)], WithContext(ctx))
+	return m.Chat(tokenizer, messages, opts...)
 }
 
 type generateFunc func([]int, *generateParams) ([]int, error)

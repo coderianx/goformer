@@ -41,9 +41,9 @@ This document describes the internal structure of Goformer, the file layout, and
 |---|---|
 | `model.go` | `AutoTokenizer` / `AutoModelForCausalLM`, model loading, weight store, `CausalLM`, `Close`, metadata |
 | `device.go` | `DeviceInfo`, `AvailableDevices`, `WithDevice`, device string parsing |
-| `generate.go` | `Generate`, generation options, sampling (temperature/top-k/top-p/repetition penalty) |
-| `chat.go` | `Chat`, `ChatOption`, streaming and incremental decoding (shared by `CausalLM` and `Engine`) |
-| `engine.go` | Continuous-batching `Engine`: request queue, single scheduler goroutine, admission control, page allocator/block tables, prefill chunks + batched decode, sampling/EOS/callback handling, LongRoPE boundary rebuild, `EngineStats`, `EngineOption`s |
+| `generate.go` | `Generate`, generation options (including `WithContext` and `WithPriority`), context cancellation checks, sampling (temperature/top-k/top-p/repetition penalty) |
+| `chat.go` | `Chat`/`ChatContext`, `ChatOption`, streaming and incremental decoding (shared by `CausalLM` and `Engine`) |
+| `engine.go` | Continuous-batching `Engine`: request queue with bounded capacity/backpressure, priority ordering, context cancellation and per-request timeout handling, single scheduler goroutine, admission control, page allocator/block tables, prefill chunks + batched decode, sampling/EOS/callback handling, LongRoPE boundary rebuild, `EngineStats`, `EngineOption`s |
 | `paged_kv.go` | `pagedModel`/`pagedKVCache` interfaces, CPU paged KV cache, paged KV append/attention, CPU `forwardPaged` for dense and Gemma models, per-item RoPE selection for LongRoPE |
 | `config.go` | `config.json` parsing, family detection, normalized `modelConfig`, standard RoPE scaling and LongRoPE frequencies |
 | `quant.go` | GGML quantized block formats (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/Q4_K/Q5_K/Q6_K): dequantization, direct CPU blockwise dot products, row scratch pool |
@@ -163,7 +163,11 @@ Engine.NewEngine(model, opts...)
   ├─ pagedModel.newPagedCache(pageSize, numBlocks, tokenCap)  (CPU f32 page arrays or CUDA device pages)
   └─ go scheduler goroutine
        ├─ drain incoming requests (mutex-protected slice + wake channel)
+       ├─ stable-sort pending queue by priority (higher first, FIFO within equal)
+       ├─ drop queued requests whose context is done (returns ctx.Err(), frees queue slot)
+       ├─ cancel active sequences whose context is done (returns ctx.Err(), frees KV pages)
        ├─ admit waiting requests while active < maxBatch and prompt pages fit
+       │    ├─ skip requests that do not fit in remaining pages so later ones can run
        │    └─ fail with "KV cache exhausted" when no active sequence can free pages
        ├─ LongRoPE boundary check per sequence: ensure pages, reset processed=0, longRope=true
        ├─ build one token batch across all active sequences:
@@ -175,11 +179,14 @@ Engine.NewEngine(model, opts...)
        │    └─ CUDA: dim-major kernels on a dedicated stream, upload batch metadata,
        │             per-item cos/sin tables, k_append_kv_paged, k_attention_paged_dm,
        │             k_gather_cols + lm_head only for sequences that sampled
-       ├─ sample next token for sequences whose chunk finished the current token list
+       ├─ for each sequence that finished its chunk: check context, sample next token
        │    ├─ repetition penalty, greedy/sampling RNG, EOS/max tokens/onToken callback
+       │    ├─ check context again after callback (cancellation fails the request)
        │    └─ release all physical pages and return result when finished
        └─ loop (or fail all outstanding requests and close cache on Close)
 ```
+
+Each request owns a caller context and a derived context (with `WithRequestTimeout` applied when configured). A context `AfterFunc` wakes the scheduler on cancellation, and the request waits on either the result or its caller context so cancellation returns promptly even while the scheduler is busy; the scheduler later removes the request, releases its KV pages and releases the timeout timer/wake hook. The pending queue is bounded when `WithMaxQueueSize` is set (`ErrEngineQueueFull`), and priority ordering is applied each time pending requests are merged. Because requests may be dropped while the scheduler is inside a forward step or a callback, callbacks may still run once after their caller returned due to cancellation; cleanup happens at the next scheduling boundary.
 
 `pagedModel` extends the model interfaces for CPU/CUDA dense and Gemma backends:
 

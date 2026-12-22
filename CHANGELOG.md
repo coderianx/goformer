@@ -2,6 +2,30 @@
 
 All notable changes to Goformer are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-21
+
+### Added
+
+- **Context support for generation and serving**:
+  - `WithContext(ctx)` `GenerateOption` and `WithPriority(p)` (Engine scheduling priority, higher first with FIFO ties); nil contexts are treated as `context.Background()`.
+  - Convenience APIs: `CausalLM.GenerateContext`, `CausalLM.ChatContext`, `Engine.GenerateContext`, `Engine.GenerateBatchContext` and `Engine.ChatContext`. `WithContext` also works with `Chat` and `GenerateBatch` options.
+  - `CausalLM.Generate`/`Chat` check the context at token boundaries (before and after prefill, before sampling and after token callbacks when canceled, generation returns `context.Canceled`/`context.DeadlineExceeded`).
+- **Engine queue management**:
+  - `WithMaxQueueSize(n)` bounds the pending (not active) request queue; overflowing requests fail immediately with the exported `ErrEngineQueueFull`. `0` (default) keeps the queue unbounded. `WithRequestTimeout(d)` applies a default deadline to every Engine request (shorter caller deadlines win; `0` disables).
+  - Exported `ErrEngineClosed` sentinel replaces the internal closed error (same message). Exposed `EngineStats.MaxQueueSize`.
+  - Requests are ordered by priority when merged into the pending queue; admission skips a request that does not fit in remaining KV pages so smaller queued requests can still run instead of head-of-line blocking.
+  - Context cancellation removes queued requests and stops active sequences at the next scheduler/token boundary, returning the context error, freeing KV pages, releasing timeout timers/wake hooks and decrementing active/pending counts. Callers waiting on a request return promptly on context cancellation even if the scheduler is busy. `GenerateBatch` returns the context error promptly instead of waiting for canceled siblings.
+- **Tests**: context cancellation/timeout for `Generate`, `Chat`, `Engine.Generate`, `Engine.Chat`, `Engine.GenerateBatch`; active and pending cancellation cleanup; bounded queue rejection with `ErrEngineQueueFull`; priority ordering; Engine request timeout; timer/hook release verified under `go test -race ./...`.
+
+### Changed
+
+- `generateParams` carries a context and priority; `engine.go` request state tracks caller/request contexts, cancel function and wake hook; `Engine` scheduler and `runStep` sweep canceled requests before admission and around sampling/callbacks; `GenerateBatch` builds options once and releases unadmitted request timers on early errors.
+- Version bumped to `0.6.0`; README, architecture guide and CONTRIBUTING updated with context/timeout, priority, queue limit and sentinel error documentation.
+
+### Verified
+
+- `go test ./...`, `go test -race ./...` and `go vet ./...` pass on CPU; existing synthetic Engine parity, LongRoPE and KV-exhaustion tests continue to pass.
+
 ## [0.5.0] - 2026-12-19
 
 ### Added
