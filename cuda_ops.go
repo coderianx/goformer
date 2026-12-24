@@ -196,12 +196,14 @@ type cudaRunState struct {
 	cosLocalCPU, sinLocalCPU []float32
 
 	logitsDev uintptr
+	moe       cudaMoEScratch
 }
 
 type cudaStateDims struct {
 	hidden, inter, qDim, kvDim, vocab, layers, ropeHalf int
 	hasLocalRope                                        bool
 	cacheLimit                                          int
+	numExperts, moeInter, topK                          int
 }
 
 func newCUDARunState(ctx *cudaContext, d cudaStateDims) (*cudaRunState, error) {
@@ -272,6 +274,12 @@ func newCUDARunState(ctx *cudaContext, d cudaStateDims) (*cudaRunState, error) {
 		}
 		if err != nil {
 			return err
+		}
+		if d.numExperts > 0 {
+			s.moe, err = allocCUDAMoEScratch(ctx, s.pool, d.hidden, d.moeInter, d.numExperts, d.topK, cudaPrefillChunk)
+			if err != nil {
+				return err
+			}
 		}
 		if r := ctx.lib.cuStreamCreate(&s.stream, 0); r != 0 {
 			return ctx.lib.err("cuStreamCreate", r)
@@ -458,6 +466,10 @@ func (s *cudaRunState) silu(x uintptr, n int) error {
 
 func (s *cudaRunState) gelu(x uintptr, n int) error {
 	return s.elementwise("k_gelu", n, x, n)
+}
+
+func (s *cudaRunState) sigmoid(x uintptr, n int) error {
+	return s.elementwise("k_sigmoid", n, x, n)
 }
 
 func (s *cudaRunState) mul(a, b uintptr, n int) error {

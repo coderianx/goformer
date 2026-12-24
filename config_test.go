@@ -514,7 +514,7 @@ func equalInts(a, b []int) bool {
 
 func TestArchitectureRegistry(t *testing.T) {
 	got := supportedModelTypes()
-	want := []string{"gemma2", "gemma3", "granite", "llama", "mistral", "olmo2", "phi3", "qwen2", "qwen3", "smollm3"}
+	want := []string{"gemma2", "gemma3", "granite", "llama", "minimax_m2", "mistral", "muse_glimmer", "nanbeige", "olmo2", "phi3", "qwen2", "qwen3", "qwen3_moe", "smollm3"}
 	if len(got) != len(want) {
 		t.Fatalf("supportedModelTypes = %v, want %v", got, want)
 	}

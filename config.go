@@ -125,6 +125,22 @@ func parseRopeScaling(raw json.RawMessage, maxPos int) (*ropeScaling, error) {
 	return rs, nil
 }
 
+type rawRopeParams struct {
+	RopeTheta           *float64 `json:"rope_theta"`
+	PartialRotaryFactor *float64 `json:"partial_rotary_factor"`
+	RopeType            string   `json:"rope_type"`
+	Type                string   `json:"type"`
+	Factor              *float64 `json:"factor"`
+	OriginalMaxPosition *int     `json:"original_max_position_embeddings"`
+	LowFreqFactor       *float64 `json:"low_freq_factor"`
+	HighFreqFactor      *float64 `json:"high_freq_factor"`
+	BetaFast            *float64 `json:"beta_fast"`
+	BetaSlow            *float64 `json:"beta_slow"`
+	AttentionFactor     *float64 `json:"attention_factor"`
+	Mscale              *float64 `json:"mscale"`
+	MscaleAllDim        *float64 `json:"mscale_all_dim"`
+}
+
 type rawModelConfig struct {
 	Architectures         []string        `json:"architectures"`
 	ModelType             string          `json:"model_type"`
@@ -158,6 +174,24 @@ type rawModelConfig struct {
 	AttentionMultiplier   *float64        `json:"attention_multiplier"`
 	LogitsScaling         *float64        `json:"logits_scaling"`
 	NoRopeLayers          []int           `json:"no_rope_layers"`
+	MoeIntermediateSize   int             `json:"moe_intermediate_size"`
+	NumExperts            int             `json:"num_experts"`
+	NumLocalExperts       int             `json:"num_local_experts"`
+	NumExpertsPerTok      int             `json:"num_experts_per_tok"`
+	DecoderSparseStep     int             `json:"decoder_sparse_step"`
+	MLPOnlyLayers         []int           `json:"mlp_only_layers"`
+	NormTopKProb          *bool           `json:"norm_topk_prob"`
+	ScoringFunc           string          `json:"scoring_func"`
+	RotaryDim             *int            `json:"rotary_dim"`
+	NumLoops              int             `json:"num_loops"`
+	LoopLossWeights       []float64       `json:"loop_loss_weights"`
+	SkipLoopFinalNorm     *bool           `json:"skip_loop_final_norm"`
+	LayerTypes            []string        `json:"layer_types"`
+	LayerRopeTheta        []float64       `json:"layer_rope_theta"`
+	QKScaleFactor         *float64        `json:"qk_scale_factor"`
+	OutputMultiplier      *float64        `json:"output_multiplier"`
+	PostNormEps           *float64        `json:"post_norm_eps"`
+	RopeParameters        *rawRopeParams  `json:"rope_parameters"`
 	BosTokenID            intOrSlice      `json:"bos_token_id"`
 	EosTokenID            intOrSlice      `json:"eos_token_id"`
 	PadTokenID            intOrSlice      `json:"pad_token_id"`
@@ -198,6 +232,21 @@ type modelConfig struct {
 	LogitsScaling        float64
 	UseRopeLayers        []bool // per-layer RoPE enable flags (SmolLM3 no_rope_layers); nil = all layers
 	NormStoredWithOne    bool   // GGUF Gemma norms already have +1 baked into the weight
+	MoeIntermediateSize  int    // per-expert intermediate size (Qwen3-MoE / MiniMax-M2)
+	NumExperts           int    // routed experts per MoE layer
+	NumExpertsPerTok     int    // active experts per token
+	DecoderSparseStep    int    // MoE layer frequency (1 = every layer)
+	MLPOnlyLayers        []int  // layer indices that use the dense MLP instead of MoE
+	NormTopKProb         bool   // normalize selected expert weights to sum to 1
+	MoeRouting           string // "softmax" (Qwen3-MoE) or "sigmoid_bias" (MiniMax-M2)
+	NumLoops             int    // logical transformer loops sharing physical weights (Nanbeige)
+	SkipLoopFinalNorm    bool   // skip the norm between Nanbeige loops
+	UseSlidingLayers     []bool // explicit per-layer sliding-attention flags (Muse Glimmer)
+	QKNormFullWidth      bool   // Q/K RMSNorm covers the whole projection (OLMo 2, MiniMax-M2)
+	QKScaleFactor        float64
+	CenteredNorms        bool // layer norms store (weight-1) and apply (1+weight) (Muse Glimmer safetensors)
+	PostNormEps          float64
+	LogitsMultiplier     float64
 	EosTokenIDs          []int
 	BosTokenIDs          []int
 	PadTokenIDs          []int
@@ -244,6 +293,14 @@ func parseModelConfig(data []byte) (*modelConfig, error) {
 		family = "llama"
 	case "Qwen3ForCausalLM":
 		family = "qwen3"
+	case "Qwen3MoeForCausalLM":
+		family = "qwen3_moe"
+	case "NanbeigeForCausalLM":
+		family = "nanbeige"
+	case "MiniMaxM2ForCausalLM":
+		family = "minimax_m2"
+	case "MuseGlimmerForConditionalGeneration":
+		family = "muse_glimmer"
 	case "Gemma2ForCausalLM":
 		family = "gemma2"
 	case "Gemma3ForCausalLM", "Gemma3ForConditionalGeneration":
@@ -267,6 +324,14 @@ func parseModelConfig(data []byte) (*modelConfig, error) {
 			family = "llama"
 		case "qwen3":
 			family = "qwen3"
+		case "qwen3_moe":
+			family = "qwen3_moe"
+		case "nanbeige":
+			family = "nanbeige"
+		case "minimax_m2":
+			family = "minimax_m2"
+		case "muse_glimmer", "muse_glimmer_text":
+			family = "muse_glimmer"
 		case "gemma2":
 			family = "gemma2"
 		case "gemma3", "gemma3_text":
@@ -309,6 +374,10 @@ func parseModelConfig(data []byte) (*modelConfig, error) {
 		EmbeddingMultiplier: 1,
 		ResidualMultiplier:  1,
 		LogitsScaling:       1,
+		LogitsMultiplier:    1,
+		DecoderSparseStep:   1,
+		NumLoops:            1,
+		MoeRouting:          "softmax",
 	}
 	if raw.NumKeyValueHeads != nil {
 		c.NumKVHeads = *raw.NumKeyValueHeads
@@ -337,6 +406,18 @@ func parseModelConfig(data []byte) (*modelConfig, error) {
 	}
 	if raw.PartialRotaryFactor != nil {
 		c.PartialRotaryFactor = *raw.PartialRotaryFactor
+	}
+	if raw.RopeParameters != nil {
+		if raw.RopeTheta == nil && raw.RopeParameters.RopeTheta != nil {
+			c.RopeTheta = *raw.RopeParameters.RopeTheta
+		}
+		if raw.PartialRotaryFactor == nil && raw.RopeParameters.PartialRotaryFactor != nil {
+			c.PartialRotaryFactor = *raw.RopeParameters.PartialRotaryFactor
+		}
+	}
+	if raw.RotaryDim != nil && raw.PartialRotaryFactor == nil &&
+		(raw.RopeParameters == nil || raw.RopeParameters.PartialRotaryFactor == nil) && c.HeadDim > 0 {
+		c.PartialRotaryFactor = float64(*raw.RotaryDim) / float64(c.HeadDim)
 	}
 	if raw.SlidingWindow != nil {
 		c.SlidingWindow = *raw.SlidingWindow
@@ -393,6 +474,80 @@ func parseModelConfig(data []byte) (*modelConfig, error) {
 	if raw.LogitsScaling != nil && *raw.LogitsScaling > 0 {
 		c.LogitsScaling = *raw.LogitsScaling
 	}
+	c.MoeIntermediateSize = raw.MoeIntermediateSize
+	c.NumExperts = raw.NumExperts
+	if c.NumExperts == 0 {
+		c.NumExperts = raw.NumLocalExperts
+	}
+	c.NumExpertsPerTok = raw.NumExpertsPerTok
+	if raw.DecoderSparseStep > 0 {
+		c.DecoderSparseStep = raw.DecoderSparseStep
+	}
+	c.MLPOnlyLayers = append([]int(nil), raw.MLPOnlyLayers...)
+	if raw.NormTopKProb != nil {
+		c.NormTopKProb = *raw.NormTopKProb
+	}
+	if raw.NumLoops > 0 {
+		c.NumLoops = raw.NumLoops
+	}
+	if len(raw.LoopLossWeights) > 0 {
+		c.NumLoops = len(raw.LoopLossWeights) + 1
+	}
+	if raw.SkipLoopFinalNorm != nil {
+		c.SkipLoopFinalNorm = *raw.SkipLoopFinalNorm
+	}
+	if family == "minimax_m2" {
+		if c.MoeIntermediateSize == 0 {
+			c.MoeIntermediateSize = raw.IntermediateSize
+		}
+		c.DecoderSparseStep = 1
+		c.MoeRouting = "sigmoid_bias"
+		if raw.ScoringFunc == "softmax" {
+			c.MoeRouting = "softmax"
+		}
+		c.QKNormFullWidth = true
+	}
+	if family == "muse_glimmer" {
+		c.CenteredNorms = true
+		if raw.QKScaleFactor != nil {
+			c.QKScaleFactor = *raw.QKScaleFactor
+		} else {
+			c.QKScaleFactor = 3.87
+		}
+		if raw.OutputMultiplier != nil && *raw.OutputMultiplier != 0 {
+			c.LogitsMultiplier = *raw.OutputMultiplier
+		}
+		if raw.PostNormEps != nil {
+			c.PostNormEps = *raw.PostNormEps
+		} else {
+			c.PostNormEps = 1e-8
+		}
+		if len(raw.LayerTypes) > 0 {
+			if len(raw.LayerTypes) != c.NumLayers {
+				return nil, fmt.Errorf("invalid model config: layer_types has %d entries, want num_hidden_layers=%d", len(raw.LayerTypes), c.NumLayers)
+			}
+			c.UseSlidingLayers = make([]bool, len(raw.LayerTypes))
+			for i, typ := range raw.LayerTypes {
+				c.UseSlidingLayers[i] = typ == "sliding_attention" || typ == "sliding"
+			}
+		} else {
+			c.UseSlidingLayers = make([]bool, c.NumLayers)
+			for i := range c.UseSlidingLayers {
+				c.UseSlidingLayers[i] = (c.NumLayers-1-i)%4 != 0
+			}
+		}
+		if len(raw.LayerRopeTheta) > 0 {
+			if len(raw.LayerRopeTheta) != c.NumLayers {
+				return nil, fmt.Errorf("invalid model config: layer_rope_theta has %d entries, want num_hidden_layers=%d", len(raw.LayerRopeTheta), c.NumLayers)
+			}
+			c.UseRopeLayers = make([]bool, len(raw.LayerRopeTheta))
+			for i, theta := range raw.LayerRopeTheta {
+				c.UseRopeLayers[i] = theta != 0
+			}
+		} else {
+			c.UseRopeLayers = append([]bool(nil), c.UseSlidingLayers...)
+		}
+	}
 	if len(raw.NoRopeLayers) > 0 {
 		if len(raw.NoRopeLayers) != c.NumLayers {
 			return nil, fmt.Errorf("invalid model config: no_rope_layers has %d entries, want num_hidden_layers=%d", len(raw.NoRopeLayers), c.NumLayers)
@@ -438,6 +593,23 @@ func parseModelConfig(data []byte) (*modelConfig, error) {
 	}
 	if c.HeadDim <= 0 || c.HeadDim%2 != 0 {
 		return nil, fmt.Errorf("invalid model config: head_dim (%d) must be a positive even number", c.HeadDim)
+	}
+	if family == "qwen3_moe" || family == "minimax_m2" {
+		if c.NumExperts <= 0 || c.NumExpertsPerTok <= 0 || c.NumExpertsPerTok > c.NumExperts || c.MoeIntermediateSize <= 0 {
+			return nil, fmt.Errorf("invalid %s config: num_experts=%d, num_experts_per_tok=%d, moe_intermediate_size=%d",
+				family, c.NumExperts, c.NumExpertsPerTok, c.MoeIntermediateSize)
+		}
+		if c.DecoderSparseStep <= 0 {
+			c.DecoderSparseStep = 1
+		}
+		for _, idx := range c.MLPOnlyLayers {
+			if idx < 0 || idx >= c.NumLayers {
+				return nil, fmt.Errorf("invalid %s config: mlp_only_layers index %d out of range [0,%d)", family, idx, c.NumLayers)
+			}
+		}
+	}
+	if family == "nanbeige" && c.NumLoops < 1 {
+		return nil, fmt.Errorf("invalid nanbeige config: num_loops=%d", c.NumLoops)
 	}
 	ropeDim := int(float64(c.HeadDim) * c.PartialRotaryFactor)
 	if ropeDim <= 0 || ropeDim%2 != 0 {

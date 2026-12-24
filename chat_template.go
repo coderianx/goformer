@@ -199,6 +199,8 @@ func renderNodes(sb *strings.Builder, ctx *evalContext, nodes []tmplNode) error 
 			} else {
 				ctx.set(x.name, v)
 			}
+		case *macroNode:
+			ctx.set(x.name, &macroValue{name: x.name, params: x.params, body: x.body})
 		}
 	}
 	return nil

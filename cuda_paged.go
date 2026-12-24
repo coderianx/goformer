@@ -52,9 +52,10 @@ type cudaPagedKV struct {
 
 	logitsDev  uintptr
 	logitsHost []float32
+	moe        cudaMoEScratch
 }
 
-func newCUDAPagedCache(ctx *cudaContext, pageSize, numBlocks, maxBatch, maxPos, hidden, inter, qDim, kvDim, layers, vocab, ropeHalf int, hasLocal bool) (*cudaPagedKV, error) {
+func newCUDAPagedCache(ctx *cudaContext, pageSize, numBlocks, maxBatch, maxPos, hidden, inter, qDim, kvDim, layers, vocab, ropeHalf int, hasLocal bool, numExperts, moeInter, topK int) (*cudaPagedKV, error) {
 	if pageSize <= 0 || numBlocks <= 0 || maxBatch <= 0 || maxPos <= 0 {
 		return nil, fmt.Errorf("goformer: invalid CUDA paged KV cache configuration (pageSize=%d blocks=%d maxBatch=%d maxPos=%d)", pageSize, numBlocks, maxBatch, maxPos)
 	}
@@ -133,6 +134,12 @@ func newCUDAPagedCache(ctx *cudaContext, pageSize, numBlocks, maxBatch, maxPos, 
 				return err
 			}
 			if p.vPages[i], err = p.pool.alloc(pageBytes); err != nil {
+				return err
+			}
+		}
+		if numExperts > 0 {
+			p.moe, err = allocCUDAMoEScratch(ctx, p.pool, hidden, moeInter, numExperts, topK, maxBatch)
+			if err != nil {
 				return err
 			}
 		}

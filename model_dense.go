@@ -42,6 +42,7 @@ type runState struct {
 	vCache [][]float32
 	scores []float32 // attention scores scratch: [cacheLen]
 
+	moe     moeCPUScratch
 	prefill *cpuPrefillBuffers // lazily allocated batched prefill scratch
 }
 
@@ -159,6 +160,10 @@ func init() {
 	registerArchitecture("qwen2", buildDenseModel)
 	registerArchitecture("llama", buildDenseModel)
 	registerArchitecture("qwen3", buildDenseModel)
+	registerArchitecture("qwen3_moe", buildDenseModel)
+	registerArchitecture("nanbeige", buildDenseModel)
+	registerArchitecture("minimax_m2", buildDenseModel)
+	registerArchitecture("muse_glimmer", buildDenseModel)
 	registerArchitecture("mistral", buildDenseModel)
 	registerArchitecture("phi3", buildDenseModel)
 	registerArchitecture("olmo2", buildDenseModel)
@@ -185,6 +190,16 @@ type denseLayer struct {
 
 	gateW, upW, downW *tensor
 
+	// Qwen3-MoE / MiniMax-M2: router projection [numExperts, hidden],
+	// optional router correction bias, and routed experts.
+	isMoE      bool
+	routerW    *tensor
+	routerBias []float32
+	experts    []moeExpert
+
+	// Muse Glimmer attention output gate: sigmoid(gate_proj(x)) * attn_out.
+	attnGateW *tensor
+
 	noRope    bool // SmolLM3 NoPE layers
 	isSliding bool
 	window    int
@@ -201,6 +216,7 @@ type denseModel struct {
 	hidden, inter, vocab, maxPos int
 	headDim, numHeads, numKV     int
 	qDim, kvDim, ropeDim         int
+	scratchInter                 int // max(inter, moeInter) for scratch buffers
 
 	ropeInv           []float64
 	ropeAttnScale     float32
@@ -217,11 +233,32 @@ type denseModel struct {
 	olmo2              bool
 	residualMultiplier float32
 	logitsScaling      float32
+
+	moe          bool
+	moeRouting   string
+	numExperts   int
+	topK         int
+	moeInter     int
+	normTopKProb bool
+
+	loops             int
+	physLayers        int
+	skipLoopFinalNorm bool
+	qkNormFullWidth   bool
+	centeredNorms     bool
+	postNormEps       float32
+	attnOutNorm       bool
+	ffnOutNorm        bool
+	embedNorm         bool
+	logitsMultiplier  float32
 }
 
 func newDenseModel(cfg *modelConfig, ws *weightStore) (*denseModel, error) {
 	m := &denseModel{cfg: cfg}
 	prefixes := []string{"model."}
+	if cfg.ModelType == "muse_glimmer" {
+		prefixes = []string{"model.language_model.", "model."}
+	}
 	hidden := cfg.HiddenSize
 	inter := cfg.IntermediateSize
 	headDim := cfg.HeadDim
@@ -233,6 +270,40 @@ func newDenseModel(cfg *modelConfig, ws *weightStore) (*denseModel, error) {
 	m.hidden, m.inter, m.vocab, m.maxPos = hidden, inter, cfg.VocabSize, cfg.MaxPosition
 	m.headDim, m.numHeads, m.numKV = headDim, numHeads, numKV
 	m.qDim, m.kvDim, m.ropeDim = qDim, kvDim, ropeDim
+	m.scratchInter = inter
+	m.moe = cfg.ModelType == "qwen3_moe" || cfg.ModelType == "minimax_m2"
+	if m.moe {
+		m.numExperts = cfg.NumExperts
+		m.topK = cfg.NumExpertsPerTok
+		m.moeInter = cfg.MoeIntermediateSize
+		m.normTopKProb = cfg.NormTopKProb
+		m.moeRouting = cfg.MoeRouting
+		if m.moeRouting == "" {
+			m.moeRouting = "softmax"
+		}
+		if m.moeInter > m.scratchInter {
+			m.scratchInter = m.moeInter
+		}
+	}
+	m.loops = cfg.NumLoops
+	if m.loops < 1 {
+		m.loops = 1
+	}
+	m.physLayers = cfg.NumLayers
+	m.skipLoopFinalNorm = cfg.SkipLoopFinalNorm
+	m.qkNormFullWidth = cfg.QKNormFullWidth
+	m.centeredNorms = cfg.CenteredNorms
+	m.attnOutNorm = cfg.ModelType == "muse_glimmer"
+	m.ffnOutNorm = cfg.ModelType == "muse_glimmer"
+	m.embedNorm = cfg.ModelType == "muse_glimmer"
+	m.logitsMultiplier = float32(cfg.LogitsMultiplier)
+	if m.logitsMultiplier == 0 {
+		m.logitsMultiplier = 1
+	}
+	m.postNormEps = m.normEps
+	if cfg.PostNormEps > 0 {
+		m.postNormEps = float32(cfg.PostNormEps)
+	}
 	m.normEps = float32(cfg.RMSNormEps)
 	m.attnScale = float32(1.0 / math.Sqrt(float64(headDim)))
 	if cfg.ModelType == "granite" && cfg.AttentionMultiplier > 0 {
@@ -253,7 +324,11 @@ func newDenseModel(cfg *modelConfig, ws *weightStore) (*denseModel, error) {
 	if m.logitsScaling == 0 {
 		m.logitsScaling = 1
 	}
-	m.qkNorm = cfg.ModelType == "qwen3" || cfg.ModelType == "olmo2"
+	m.qkNorm = cfg.ModelType == "qwen3" || cfg.ModelType == "qwen3_moe" || cfg.ModelType == "olmo2" ||
+		cfg.ModelType == "minimax_m2" || cfg.ModelType == "muse_glimmer"
+	if cfg.ModelType == "olmo2" {
+		m.qkNormFullWidth = true
+	}
 
 	var inv []float64
 	var ropeScale float32
@@ -371,7 +446,19 @@ func newDenseModel(cfg *modelConfig, ws *weightStore) (*denseModel, error) {
 			if l.inputNorm, err = mustVector(ws, prefixes, p+"input_layernorm.weight", hidden); err != nil {
 				return nil, err
 			}
-			if l.postAttnNorm, err = mustVector(ws, prefixes, p+"post_attention_layernorm.weight", hidden); err != nil {
+			if cfg.ModelType == "muse_glimmer" {
+				// Muse Glimmer: post-attention norm (before the residual add),
+				// pre-FFN norm (used as postAttnNorm below), and post-FFN norm.
+				if l.attnOutNorm, err = mustVector(ws, prefixes, p+"post_attention_layernorm.weight", hidden); err != nil {
+					return nil, err
+				}
+				if l.postAttnNorm, err = mustVector(ws, prefixes, p+"pre_feedforward_layernorm.weight", hidden); err != nil {
+					return nil, err
+				}
+				if l.ffnOutNorm, err = mustVector(ws, prefixes, p+"post_feedforward_layernorm.weight", hidden); err != nil {
+					return nil, err
+				}
+			} else if l.postAttnNorm, err = mustVector(ws, prefixes, p+"post_attention_layernorm.weight", hidden); err != nil {
 				return nil, err
 			}
 			if cfg.ModelType == "phi3" {
@@ -445,29 +532,121 @@ func newDenseModel(cfg *modelConfig, ws *weightStore) (*denseModel, error) {
 					}
 				}
 				if m.qkNorm {
-					if l.qNorm, err = mustVector(ws, prefixes, p+"self_attn.q_norm.weight", headDim); err != nil {
+					if m.qkNormFullWidth {
+						if l.qNorm, err = mustVector(ws, prefixes, p+"self_attn.q_norm.weight", qDim); err != nil {
+							return nil, err
+						}
+						if l.kNorm, err = mustVector(ws, prefixes, p+"self_attn.k_norm.weight", kvDim); err != nil {
+							return nil, err
+						}
+					} else if cfg.ModelType == "muse_glimmer" {
+						// Safetensors checkpoints have weightless QK RMSNorm plus
+						// a Q scale factor; GGUF conversions synthesize q_norm/k_norm
+						// weights with the factor folded in.
+						if qt, qname, ok := pickTensor(ws, prefixes, p+"self_attn.q_norm.weight"); ok {
+							if err := checkVector(qt, qname, headDim); err != nil {
+								return nil, err
+							}
+							if l.qNorm, err = toFloat32Vec(qt, qname); err != nil {
+								return nil, err
+							}
+							if l.kNorm, err = mustVector(ws, prefixes, p+"self_attn.k_norm.weight", headDim); err != nil {
+								return nil, err
+							}
+						} else {
+							scale := float32(cfg.QKScaleFactor)
+							if scale == 0 {
+								scale = 1
+							}
+							l.qNorm = make([]float32, headDim)
+							l.kNorm = make([]float32, headDim)
+							for d := 0; d < headDim; d++ {
+								l.qNorm[d] = scale
+								l.kNorm[d] = 1
+							}
+						}
+					} else {
+						if l.qNorm, err = mustVector(ws, prefixes, p+"self_attn.q_norm.weight", headDim); err != nil {
+							return nil, err
+						}
+						if l.kNorm, err = mustVector(ws, prefixes, p+"self_attn.k_norm.weight", headDim); err != nil {
+							return nil, err
+						}
+					}
+				}
+				if cfg.ModelType == "muse_glimmer" {
+					if l.attnGateW, err = mustMatrix(ws, prefixes, p+"self_attn.gate_proj.weight", qDim, hidden); err != nil {
 						return nil, err
 					}
-					if l.kNorm, err = mustVector(ws, prefixes, p+"self_attn.k_norm.weight", headDim); err != nil {
-						return nil, err
+				}
+				// Qwen3-MoE / MiniMax-M2 layers replace the dense MLP with a
+				// sparse expert block. Some converted checkpoints keep dense
+				// MLP tensors on selected layers (mlp_only_layers /
+				// decoder_sparse_step); those fall through to the dense loader.
+				if layerUsesMoE(cfg, i) {
+					routerSuffixes := []string{p + "mlp.gate.weight", p + "block_sparse_moe.gate.weight"}
+					if _, _, ok := pickTensor(ws, prefixes, routerSuffixes...); ok {
+						l.isMoE = true
+						if l.routerW, err = mustMatrixAny(ws, prefixes, routerSuffixes, cfg.NumExperts, hidden); err != nil {
+							return nil, err
+						}
+						if cfg.ModelType == "minimax_m2" {
+							if l.routerBias, err = optionalVectorAny(ws, prefixes, []string{
+								p + "mlp.e_score_correction_bias",
+								p + "block_sparse_moe.e_score_correction_bias",
+							}, cfg.NumExperts); err != nil {
+								return nil, err
+							}
+						}
+						l.experts = make([]moeExpert, cfg.NumExperts)
+						for e := 0; e < cfg.NumExperts; e++ {
+							ex := &l.experts[e]
+							if ex.gateW, err = mustMatrixAny(ws, prefixes, []string{
+								fmt.Sprintf("%smlp.experts.%d.gate_proj.weight", p, e),
+								fmt.Sprintf("%smlp.experts.%d.w1.weight", p, e),
+								fmt.Sprintf("%sblock_sparse_moe.experts.%d.w1.weight", p, e),
+							}, m.moeInter, hidden); err != nil {
+								return nil, err
+							}
+							if ex.upW, err = mustMatrixAny(ws, prefixes, []string{
+								fmt.Sprintf("%smlp.experts.%d.up_proj.weight", p, e),
+								fmt.Sprintf("%smlp.experts.%d.w3.weight", p, e),
+								fmt.Sprintf("%sblock_sparse_moe.experts.%d.w3.weight", p, e),
+							}, m.moeInter, hidden); err != nil {
+								return nil, err
+							}
+							if ex.downW, err = mustMatrixAny(ws, prefixes, []string{
+								fmt.Sprintf("%smlp.experts.%d.down_proj.weight", p, e),
+								fmt.Sprintf("%smlp.experts.%d.w2.weight", p, e),
+								fmt.Sprintf("%sblock_sparse_moe.experts.%d.w2.weight", p, e),
+							}, hidden, m.moeInter); err != nil {
+								return nil, err
+							}
+						}
 					}
 				}
-				if l.gateW, err = mustMatrix(ws, prefixes, p+"mlp.gate_proj.weight", inter, hidden); err != nil {
-					return nil, err
-				}
-				if l.upW, err = mustMatrix(ws, prefixes, p+"mlp.up_proj.weight", inter, hidden); err != nil {
-					return nil, err
-				}
-				if l.downW, err = mustMatrix(ws, prefixes, p+"mlp.down_proj.weight", hidden, inter); err != nil {
-					return nil, err
+				if !l.isMoE {
+					if l.gateW, err = mustMatrix(ws, prefixes, p+"mlp.gate_proj.weight", inter, hidden); err != nil {
+						return nil, err
+					}
+					if l.upW, err = mustMatrix(ws, prefixes, p+"mlp.up_proj.weight", inter, hidden); err != nil {
+						return nil, err
+					}
+					if l.downW, err = mustMatrix(ws, prefixes, p+"mlp.down_proj.weight", hidden, inter); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
 		if cfg.UseRopeLayers != nil && i < len(cfg.UseRopeLayers) && !cfg.UseRopeLayers[i] {
 			l.noRope = true
 		}
+		if cfg.UseSlidingLayers != nil && i < len(cfg.UseSlidingLayers) && cfg.UseSlidingLayers[i] {
+			l.isSliding = true
+			l.window = cfg.SlidingWindow
+		}
 		switch cfg.ModelType {
-		case "qwen3":
+		case "qwen3", "qwen3_moe":
 			if cfg.UseSlidingWindow && cfg.SlidingWindow > 0 && i >= cfg.MaxWindowLayers {
 				l.isSliding = true
 				l.window = cfg.SlidingWindow
@@ -479,6 +658,16 @@ func newDenseModel(cfg *modelConfig, ws *weightStore) (*denseModel, error) {
 				l.window = cfg.SlidingWindow
 			}
 		}
+	}
+	// Nanbeige loops reuse the same physical layer weights across logical
+	// decoder steps; each logical step gets its own KV cache slot.
+	if m.loops > 1 {
+		phys := len(m.layers)
+		logical := make([]denseLayer, 0, phys*m.loops)
+		for loop := 0; loop < m.loops; loop++ {
+			logical = append(logical, m.layers...)
+		}
+		m.layers = logical
 	}
 	return m, nil
 }
@@ -529,7 +718,11 @@ func (m *denseModel) vocabSize() int   { return m.vocab }
 func (m *denseModel) maxPosition() int { return m.maxPos }
 
 func (m *denseModel) newRunState(cacheLen int) (generationState, error) {
-	return newBaseRunState(cacheLen, m.hidden, m.inter, m.qDim, m.kvDim, len(m.layers)), nil
+	st := newBaseRunState(cacheLen, m.hidden, m.scratchInter, m.qDim, m.kvDim, len(m.layers))
+	if m.moe {
+		st.moe.init(1, m.numExperts, m.topK, m.moeInter, m.hidden)
+	}
+	return st, nil
 }
 
 func (m *denseModel) forwardToken(tokenID, pos int, st generationState) error {
@@ -577,7 +770,10 @@ func (m *denseModel) prefillChunkCPU(tokens []int, startPos int, st *runState, i
 	if err := st.ensureKV(startPos + C - 1); err != nil {
 		return err
 	}
-	p := st.ensurePrefill(m.hidden, m.inter, m.qDim, m.kvDim)
+	p := st.ensurePrefill(m.hidden, m.scratchInter, m.qDim, m.kvDim)
+	if m.moe {
+		p.moe.init(C, m.numExperts, m.topK, m.moeInter, m.hidden)
+	}
 	hC := m.hidden * C
 	qC := m.qDim * C
 	interC := m.inter * C
@@ -585,8 +781,17 @@ func (m *denseModel) prefillChunkCPU(tokens []int, startPos int, st *runState, i
 	for c, tok := range tokens {
 		m.embed.copyRowTo(tok, p.x[c*m.hidden:(c+1)*m.hidden], m.embedScale)
 	}
+	if m.embedNorm {
+		for c := 0; c < C; c++ {
+			x := p.x[c*m.hidden : (c+1)*m.hidden]
+			rmsNorm(x, nil, x, m.normEps, false)
+		}
+	}
 	for li := range m.layers {
 		l := &m.layers[li]
+		if m.loops > 1 && !m.skipLoopFinalNorm && li > 0 && li%m.physLayers == 0 {
+			rmsNormRows(p.x[:hC], m.norm, p.x[:hC], C, m.hidden, m.normEps, false)
+		}
 		window := 0
 		if l.isSliding {
 			window = l.window
@@ -625,10 +830,14 @@ func (m *denseModel) prefillChunkCPU(tokens []int, startPos int, st *runState, i
 			addInPlace(p.x[:hC], p.tmp[:hC])
 			continue
 		}
-		rmsNormRows(p.x[:hC], l.inputNorm, p.xn[:hC], C, m.hidden, m.normEps, false)
+		rmsNormRows(p.x[:hC], l.inputNorm, p.xn[:hC], C, m.hidden, m.normEps, m.centeredNorms)
 		matmulCPU(l.qW, p.xn[:hC], l.qB, p.q[:qC], m.qDim, m.hidden, C)
 		if m.qkNorm {
-			rmsNormHeadsRows(p.q[:qC], l.qNorm, m.numHeads, m.headDim, C, m.normEps, false)
+			if m.qkNormFullWidth {
+				rmsNormRows(p.q[:qC], l.qNorm, p.q[:qC], C, m.qDim, m.normEps, false)
+			} else {
+				rmsNormHeadsRows(p.q[:qC], l.qNorm, m.numHeads, m.headDim, C, m.normEps, false)
+			}
 		}
 		if !l.noRope {
 			for c := 0; c < C; c++ {
@@ -637,7 +846,11 @@ func (m *denseModel) prefillChunkCPU(tokens []int, startPos int, st *runState, i
 		}
 		matmulCPU(l.kW, p.xn[:hC], l.kB, p.kTmp[:kvC], m.kvDim, m.hidden, C)
 		if m.qkNorm {
-			rmsNormHeadsRows(p.kTmp[:kvC], l.kNorm, m.numKV, m.headDim, C, m.normEps, false)
+			if m.qkNormFullWidth {
+				rmsNormRows(p.kTmp[:kvC], l.kNorm, p.kTmp[:kvC], C, m.kvDim, m.normEps, false)
+			} else {
+				rmsNormHeadsRows(p.kTmp[:kvC], l.kNorm, m.numKV, m.headDim, C, m.normEps, false)
+			}
 		}
 		if !l.noRope {
 			for c := 0; c < C; c++ {
@@ -650,14 +863,30 @@ func (m *denseModel) prefillChunkCPU(tokens []int, startPos int, st *runState, i
 			copy(st.vCache[li][(startPos+c)*m.kvDim:(startPos+c+1)*m.kvDim], p.vTmp[c*m.kvDim:(c+1)*m.kvDim])
 		}
 		attentionChunkCPU(p.q[:qC], p.attn[:qC], st.kCache[li], st.vCache[li], m.numHeads, m.numKV, m.headDim, startPos, C, window, m.attnScale, 0, st.scores)
+		if l.attnGateW != nil {
+			matmulCPU(l.attnGateW, p.xn[:hC], nil, p.q[:qC], m.qDim, m.hidden, C)
+			sigmoidInPlace(p.q[:qC])
+			mulInPlace(p.attn[:qC], p.attn[:qC], p.q[:qC])
+		}
 		matmulCPU(l.oW, p.attn[:qC], nil, p.tmp[:hC], m.hidden, m.qDim, C)
+		if m.attnOutNorm {
+			rmsNormRows(p.tmp[:hC], l.attnOutNorm, p.tmp[:hC], C, m.hidden, m.postNormEps, m.centeredNorms)
+		}
 		addScaledInPlace(p.x[:hC], p.tmp[:hC], m.residualMultiplier)
-		rmsNormRows(p.x[:hC], l.postAttnNorm, p.xn[:hC], C, m.hidden, m.normEps, false)
+		rmsNormRows(p.x[:hC], l.postAttnNorm, p.xn[:hC], C, m.hidden, m.normEps, m.centeredNorms)
+		if l.isMoE {
+			moeOut := m.moeMLPBatchCPU(p.xn[:hC], C, l, &p.moe)
+			addScaledInPlace(p.x[:hC], moeOut, m.residualMultiplier)
+			continue
+		}
 		matmulCPU(l.gateW, p.xn[:hC], nil, p.gate[:interC], m.inter, m.hidden, C)
 		matmulCPU(l.upW, p.xn[:hC], nil, p.up[:interC], m.inter, m.hidden, C)
 		applyActivation(p.gate[:interC], m.act)
 		mulInPlace(p.gate[:interC], p.gate[:interC], p.up[:interC])
 		matmulCPU(l.downW, p.gate[:interC], nil, p.tmp[:hC], m.hidden, m.inter, C)
+		if m.ffnOutNorm {
+			rmsNormRows(p.tmp[:hC], l.ffnOutNorm, p.tmp[:hC], C, m.hidden, m.postNormEps, m.centeredNorms)
+		}
 		addScaledInPlace(p.x[:hC], p.tmp[:hC], m.residualMultiplier)
 	}
 	rmsNormRows(p.x[:hC], m.norm, p.x[:hC], C, m.hidden, m.normEps, false)
@@ -667,8 +896,14 @@ func (m *denseModel) prefillChunkCPU(tokens []int, startPos int, st *runState, i
 
 func (m *denseModel) forwardTokenCPU(tokenID, pos int, st *runState, inv []float64, attnScale float32) {
 	m.embed.copyRowTo(tokenID, st.x, m.embedScale)
+	if m.embedNorm {
+		rmsNorm(st.x, nil, st.x, m.normEps, false)
+	}
 	for li := range m.layers {
 		l := &m.layers[li]
+		if m.loops > 1 && !m.skipLoopFinalNorm && li > 0 && li%m.physLayers == 0 {
+			rmsNorm(st.x, m.norm, st.x, m.normEps, false)
+		}
 		window := 0
 		if l.isSliding {
 			window = l.window
@@ -700,13 +935,17 @@ func (m *denseModel) forwardTokenCPU(tokenID, pos int, st *runState, inv []float
 			addInPlace(st.x, st.xn)
 			continue
 		}
-		rmsNorm(st.x, l.inputNorm, st.xn, m.normEps, false)
+		rmsNorm(st.x, l.inputNorm, st.xn, m.normEps, m.centeredNorms)
 
 		// Queries.
 		l.qW.matvec(st.xn, st.q)
 		addBias(st.q, l.qB)
 		if m.qkNorm {
-			rmsNormHeads(st.q, l.qNorm, m.numHeads, m.headDim, m.normEps, false)
+			if m.qkNormFullWidth {
+				rmsNorm(st.q, l.qNorm, st.q, m.normEps, false)
+			} else {
+				rmsNormHeads(st.q, l.qNorm, m.numHeads, m.headDim, m.normEps, false)
+			}
 		}
 		if !l.noRope {
 			applyRoPEHeads(st.q, m.numHeads, m.headDim, m.ropeDim, pos, inv, attnScale)
@@ -717,7 +956,11 @@ func (m *denseModel) forwardTokenCPU(tokenID, pos int, st *runState, inv []float
 		l.kW.matvec(st.xn, kSlice)
 		addBias(kSlice, l.kB)
 		if m.qkNorm {
-			rmsNormHeads(kSlice, l.kNorm, m.numKV, m.headDim, m.normEps, false)
+			if m.qkNormFullWidth {
+				rmsNorm(kSlice, l.kNorm, kSlice, m.normEps, false)
+			} else {
+				rmsNormHeads(kSlice, l.kNorm, m.numKV, m.headDim, m.normEps, false)
+			}
 		}
 		if !l.noRope {
 			applyRoPEHeads(kSlice, m.numKV, m.headDim, m.ropeDim, pos, inv, attnScale)
@@ -728,16 +971,32 @@ func (m *denseModel) forwardTokenCPU(tokenID, pos int, st *runState, inv []float
 		addBias(vSlice, l.vB)
 
 		attentionDecode(st.q, st.attn, st.kCache[li], st.vCache[li], m.numHeads, m.numKV, m.headDim, pos, window, m.attnScale, 0, st.scores)
+		if l.attnGateW != nil {
+			l.attnGateW.matvec(st.xn, st.q)
+			sigmoidInPlace(st.q[:m.qDim])
+			mulInPlace(st.attn, st.attn, st.q)
+		}
 		l.oW.matvec(st.attn, st.xn)
+		if m.attnOutNorm {
+			rmsNorm(st.xn, l.attnOutNorm, st.xn, m.postNormEps, m.centeredNorms)
+		}
 		addScaledInPlace(st.x, st.xn, m.residualMultiplier)
 
-		// MLP (SwiGLU / GeGLU).
-		rmsNorm(st.x, l.postAttnNorm, st.xn, m.normEps, false)
+		// MLP (SwiGLU / GeGLU) or sparse MoE block.
+		rmsNorm(st.x, l.postAttnNorm, st.xn, m.normEps, m.centeredNorms)
+		if l.isMoE {
+			moeOut := m.moeMLPBatchCPU(st.xn, 1, l, &st.moe)
+			addScaledInPlace(st.x, moeOut, m.residualMultiplier)
+			continue
+		}
 		l.gateW.matvec(st.xn, st.gate)
 		l.upW.matvec(st.xn, st.up)
 		applyActivation(st.gate, m.act)
 		mulInPlace(st.gate, st.gate, st.up)
 		l.downW.matvec(st.gate, st.xn)
+		if m.ffnOutNorm {
+			rmsNorm(st.xn, l.ffnOutNorm, st.xn, m.postNormEps, m.centeredNorms)
+		}
 		addScaledInPlace(st.x, st.xn, m.residualMultiplier)
 	}
 	rmsNorm(st.x, m.norm, st.x, m.normEps, false)
@@ -759,6 +1018,9 @@ func (m *denseModel) logitsCPU(st *runState, out []float32) {
 	}
 	if m.logitsScaling != 0 && m.logitsScaling != 1 {
 		scaleInPlace(out, 1/m.logitsScaling)
+	}
+	if m.logitsMultiplier != 0 && m.logitsMultiplier != 1 {
+		scaleInPlace(out, m.logitsMultiplier)
 	}
 	if m.finalSoftcap > 0 {
 		cap := m.finalSoftcap

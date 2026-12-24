@@ -86,11 +86,29 @@ func ggufPreTokenizerConfig(pre string, arch string, vocabLen int) (ggufPreConfi
 			splitBehavior: "Removed",
 			byteLevel:     true,
 		}, nil
+	case "minimax-m2", "minimax_m2":
+		return ggufPreConfig{
+			normalizerNFC: true,
+			regex:         ggufPhi4MiniPattern,
+			splitInvert:   true,
+			splitBehavior: "Removed",
+			byteLevel:     true,
+		}, nil
+	case "inkling2":
+		return ggufPreConfig{
+			regex:         ggufPhi4MiniPattern,
+			splitBehavior: "Isolated",
+			byteLevel:     true,
+		}, nil
 	case "":
 		// Some converters omit tokenizer.ggml.pre; infer from architecture.
 		switch arch {
-		case "qwen2", "qwen3":
+		case "qwen2", "qwen3", "qwen3moe":
 			return ggufPreConfig{normalizerNFC: true, regex: ggufQwen2Pattern, splitBehavior: "Isolated", byteLevel: true}, nil
+		case "minimax-m2":
+			return ggufPreConfig{normalizerNFC: true, regex: ggufPhi4MiniPattern, splitInvert: true, splitBehavior: "Removed", byteLevel: true}, nil
+		case "muse-glimmer":
+			return ggufPreConfig{regex: ggufPhi4MiniPattern, splitBehavior: "Isolated", byteLevel: true}, nil
 		case "llama":
 			return ggufPreConfig{regex: ggufLlama3Pattern, splitBehavior: "Isolated", byteLevel: true, defaultAddBOS: true}, nil
 		case "olmo2":
@@ -420,7 +438,7 @@ func llamaTokenizerFromGGUF(g *ggufFile) (*Tokenizer, error) {
 		t.normalizer = normalizerFunc(func(s string) string {
 			return "▁" + strings.ReplaceAll(s, " ", "▁")
 		})
-	} else if isMistral || arch == "llama" {
+	} else if isMistral || arch == "llama" || arch == "nanbeige" {
 		t.preTokenizer = &metaspacePreTokenizer{replacement: "▁", prependScheme: "first"}
 	} else {
 		return nil, fmt.Errorf("unsupported GGUF llama-tokenizer architecture %q", arch)

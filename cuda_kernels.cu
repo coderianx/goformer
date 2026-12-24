@@ -610,6 +610,12 @@ extern "C" __global__ void k_gelu(float *x, int n) {
   x[i] = 0.5f * v * (1.0f + fast_tanh(u));
 }
 
+extern "C" __global__ void k_sigmoid(float *x, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  x[i] = 1.0f / (1.0f + fast_exp(-x[i]));
+}
+
 extern "C" __global__ void k_mul(float *a, const float *b, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) a[i] *= b[i];
@@ -633,6 +639,24 @@ extern "C" __global__ void k_add(const float *a, const float *b, float *out, int
 extern "C" __global__ void k_copy(float *out, const float *in, int n) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) out[i] = in[i];
+}
+
+extern "C" __global__ void k_zero(float *x, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) x[i] = 0.0f;
+}
+
+// Scatters weighted expert outputs from dim-major [n][G] into the dim-major
+// token accumulator [n][C]: out[d*C + idx[g]] += src[d*G + g] * weights[g].
+extern "C" __global__ void k_moe_scatter_add(float *out, const float *src, const int *idx, const float *weights,
+                                             int n, int G, int C) {
+  int t = blockIdx.x * blockDim.x + threadIdx.x;
+  int total = n * G;
+  if (t >= total) return;
+  int d = t / G;
+  int g = t - d * G;
+  int tok = idx[g];
+  out[(long)d * C + tok] += src[(long)d * G + g] * weights[g];
 }
 
 // ---------------------------------------------------------------------------

@@ -19,6 +19,14 @@ func ggufArchitecture(arch string) (family, hfArch string, ok bool) {
 		return "llama", "LlamaForCausalLM", true
 	case "qwen3":
 		return "qwen3", "Qwen3ForCausalLM", true
+	case "qwen3moe":
+		return "qwen3_moe", "Qwen3MoeForCausalLM", true
+	case "nanbeige":
+		return "nanbeige", "NanbeigeForCausalLM", true
+	case "minimax-m2":
+		return "minimax_m2", "MiniMaxM2ForCausalLM", true
+	case "muse-glimmer":
+		return "muse_glimmer", "MuseGlimmerForConditionalGeneration", true
 	case "gemma2":
 		return "gemma2", "Gemma2ForCausalLM", true
 	case "gemma3":
@@ -60,7 +68,7 @@ func modelConfigFromGGUF(g *ggufFile) (*modelConfig, error) {
 	}
 	family, hfArch, ok := ggufArchitecture(arch)
 	if !ok {
-		return nil, fmt.Errorf("unsupported GGUF architecture %q (supported: qwen2, llama, qwen3, gemma2, gemma3, mistral, phi3, olmo2, granite, smollm3)", arch)
+		return nil, fmt.Errorf("unsupported GGUF architecture %q (supported: qwen2, llama, qwen3, qwen3moe, nanbeige, minimax-m2, muse-glimmer, gemma2, gemma3, mistral, phi3, olmo2, granite, smollm3)", arch)
 	}
 	if arch == "llama" {
 		// llama.cpp stores Mistral/Ministral checkpoints under the "llama"
@@ -136,6 +144,65 @@ func modelConfigFromGGUF(g *ggufFile) (*modelConfig, error) {
 	}
 	if c.VocabSize, err = ggufVocabSize(g, arch); err != nil {
 		return nil, err
+	}
+	if family == "qwen3_moe" || family == "minimax_m2" {
+		experts, ok := g.getInt(arch + ".expert_count")
+		if !ok || experts <= 0 {
+			return nil, fmt.Errorf("GGUF metadata is missing %s.expert_count", arch)
+		}
+		used, ok := g.getInt(arch + ".expert_used_count")
+		if !ok || used <= 0 || used > experts {
+			return nil, fmt.Errorf("GGUF metadata is missing or invalid %s.expert_used_count", arch)
+		}
+		moeInter, ok := ggufIntOrFirst(g, arch+".expert_feed_forward_length")
+		if !ok || moeInter <= 0 {
+			return nil, fmt.Errorf("GGUF metadata is missing %s.expert_feed_forward_length", arch)
+		}
+		c.NumExperts = experts
+		c.NumExpertsPerTok = used
+		c.MoeIntermediateSize = moeInter
+		c.DecoderSparseStep = 1
+		c.NormTopKProb = true
+		if family == "minimax_m2" {
+			c.MoeRouting = "sigmoid_bias"
+			c.QKNormFullWidth = true
+			if gating, ok := g.getInt(arch + ".expert_gating_func"); ok {
+				if gating == 1 {
+					c.MoeRouting = "softmax"
+				} else if gating == 2 {
+					c.MoeRouting = "sigmoid_bias"
+				}
+			}
+		}
+		if v, ok := g.getBool(arch + ".expert_weights_norm"); ok {
+			c.NormTopKProb = v
+		}
+	}
+	if family == "nanbeige" {
+		if v, ok := g.getInt(arch + ".num_loops"); ok && v > 0 {
+			c.NumLoops = v
+		}
+		if v, ok := g.getBool(arch + ".skip_loop_final_norm"); ok {
+			c.SkipLoopFinalNorm = v
+		}
+	}
+	if family == "muse_glimmer" {
+		// llama.cpp folds the centered norm's +1 into GGUF norm weights and
+		// synthesizes q_norm/k_norm weights with qk_scale_factor applied.
+		c.CenteredNorms = false
+		c.PostNormEps = 1e-8
+		if v, ok := g.getFloat(arch + ".logit_scale"); ok && v != 0 {
+			c.LogitsMultiplier = v
+		}
+		if pat, ok := g.getBools(arch + ".attention.sliding_window_pattern"); ok && len(pat) == c.NumLayers {
+			c.UseSlidingLayers = append([]bool(nil), pat...)
+		} else {
+			c.UseSlidingLayers = make([]bool, c.NumLayers)
+			for i := range c.UseSlidingLayers {
+				c.UseSlidingLayers[i] = (c.NumLayers-1-i)%4 != 0
+			}
+		}
+		c.UseRopeLayers = append([]bool(nil), c.UseSlidingLayers...)
 	}
 	if v, ok := g.getFloat(arch + ".rope.freq_base"); ok && v > 0 {
 		c.RopeTheta = v
@@ -274,6 +341,16 @@ func modelConfigFromGGUF(g *ggufFile) (*modelConfig, error) {
 		return nil, fmt.Errorf("invalid GGUF model config: rotary dimension %d must be positive and even", ropeDim)
 	}
 	return c, nil
+}
+
+func ggufIntOrFirst(g *ggufFile, key string) (int, bool) {
+	if v, ok := g.getInt(key); ok {
+		return v, true
+	}
+	if arr, ok := ggufIntArray(g, key); ok && len(arr) > 0 {
+		return int(arr[0]), true
+	}
+	return 0, false
 }
 
 func ggufVocabSize(g *ggufFile, arch string) (int, error) {
@@ -455,7 +532,7 @@ func canonicalGGUFWeightName(name string, t *tensor, cfg *modelConfig) (string, 
 		case "attn_k_norm.weight":
 			return prefix + "self_attn.k_norm.weight", true
 		case "ffn_norm.weight":
-			if cfg.ModelType == "gemma2" || cfg.ModelType == "gemma3" {
+			if cfg.ModelType == "gemma2" || cfg.ModelType == "gemma3" || cfg.ModelType == "muse_glimmer" {
 				return prefix + "pre_feedforward_layernorm.weight", true
 			}
 			return prefix + "post_attention_layernorm.weight", true
@@ -465,6 +542,21 @@ func canonicalGGUFWeightName(name string, t *tensor, cfg *modelConfig) (string, 
 			return prefix + "post_feedforward_layernorm.weight", true
 		case "ffn_gate.weight":
 			return prefix + "mlp.gate_proj.weight", true
+		case "ffn_gate_inp.weight":
+			if cfg.ModelType == "qwen3_moe" || cfg.ModelType == "minimax_m2" {
+				return prefix + "mlp.gate.weight", true
+			}
+			return "", false
+		case "exp_probs_b.bias":
+			if cfg.ModelType == "minimax_m2" {
+				return prefix + "mlp.e_score_correction_bias", true
+			}
+			return "", false
+		case "attn_gate.weight":
+			if cfg.ModelType == "muse_glimmer" {
+				return prefix + "self_attn.gate_proj.weight", true
+			}
+			return "", false
 		case "ffn_up.weight":
 			if cfg.ModelType == "phi3" && len(t.shape) == 2 && t.shape[0] == 2*cfg.IntermediateSize && t.shape[1] == cfg.HiddenSize {
 				return prefix + "mlp.gate_up_proj.weight", true
@@ -489,6 +581,19 @@ func weightStoreFromGGUF(g *ggufFile, cfg *modelConfig) (*weightStore, error) {
 	}
 	arch, _ := g.getString("general.architecture")
 	for name, t := range g.tensors {
+		if cfg.ModelType == "qwen3_moe" || cfg.ModelType == "minimax_m2" {
+			if split, ok, err := splitGGUFMoEExperts(name, t, cfg); err != nil {
+				return nil, err
+			} else if ok {
+				for _, nt := range split {
+					if _, dup := ws.tensors[nt.name]; dup {
+						return nil, fmt.Errorf("duplicate canonical weight %q (from GGUF tensor %q)", nt.name, name)
+					}
+					ws.tensors[nt.name] = nt.t
+				}
+				continue
+			}
+		}
 		canon, ok := canonicalGGUFWeightName(name, t, cfg)
 		if !ok {
 			continue
@@ -520,12 +625,100 @@ func weightStoreFromGGUF(g *ggufFile, cfg *modelConfig) (*weightStore, error) {
 	return ws, nil
 }
 
+// sliceTensorDim0 returns expert idx from a 3D tensor shaped
+// [count, rows, cols] as a zero-copy 2D tensor [rows, cols].
+func sliceTensorDim0(t *tensor, idx, rows, cols int) (*tensor, error) {
+	if len(t.shape) != 3 || t.shape[0] <= idx || t.shape[1] != rows || t.shape[2] != cols {
+		return nil, fmt.Errorf("tensor shape %v does not match [%d %d %d]", t.shape, t.shape[0], rows, cols)
+	}
+	nt := &tensor{dtype: t.dtype, shape: []int{rows, cols}}
+	if t.dtype.quantized() {
+		bs := t.dtype.quantBlockSize()
+		if cols%bs != 0 {
+			return nil, fmt.Errorf("quantized tensor columns %d not divisible by block size %d", cols, bs)
+		}
+		rowBytes := t.dtype.rowBytes(cols)
+		blockBytes := rows * rowBytes
+		if len(t.raw) < t.shape[0]*blockBytes {
+			return nil, fmt.Errorf("quantized tensor raw size %d too small for %d experts", len(t.raw), t.shape[0])
+		}
+		nt.raw = t.raw[idx*blockBytes : (idx+1)*blockBytes]
+		return nt, nil
+	}
+	elems := rows * cols
+	sz := t.dtype.size()
+	if sz == 0 || len(t.raw) < t.shape[0]*elems*sz {
+		return nil, fmt.Errorf("tensor raw size %d too small for %d experts", len(t.raw), t.shape[0])
+	}
+	start := idx * elems
+	nt.raw = t.raw[start*sz : (start+elems)*sz]
+	if t.f32 != nil {
+		nt.f32 = t.f32[start : start+elems]
+	}
+	if t.u16 != nil {
+		nt.u16 = t.u16[start : start+elems]
+	}
+	return nt, nil
+}
+
+// splitGGUFMoEExperts splits llama.cpp's packed 3D expert tensors
+// (blk.N.ffn_{gate,up,down}_exps.weight, shape [experts, rows, cols] after
+// reversing GGUF dimensions) into per-expert 2D views using the HF naming
+// scheme.
+func splitGGUFMoEExperts(name string, t *tensor, cfg *modelConfig) ([]namedTensor, bool, error) {
+	if !strings.HasPrefix(name, "blk.") || len(t.shape) != 3 {
+		return nil, false, nil
+	}
+	rest := name[len("blk."):]
+	dot := strings.IndexByte(rest, '.')
+	if dot <= 0 {
+		return nil, false, nil
+	}
+	idx, err := strconv.Atoi(rest[:dot])
+	if err != nil || idx < 0 || idx >= cfg.NumLayers {
+		return nil, false, nil
+	}
+	suffix := rest[dot+1:]
+	var kind string
+	var rows, cols int
+	switch suffix {
+	case "ffn_gate_exps.weight":
+		kind, rows, cols = "gate_proj", cfg.MoeIntermediateSize, cfg.HiddenSize
+	case "ffn_up_exps.weight":
+		kind, rows, cols = "up_proj", cfg.MoeIntermediateSize, cfg.HiddenSize
+	case "ffn_down_exps.weight":
+		kind, rows, cols = "down_proj", cfg.HiddenSize, cfg.MoeIntermediateSize
+	default:
+		return nil, false, nil
+	}
+	if t.shape[0] != cfg.NumExperts || t.shape[1] != rows || t.shape[2] != cols {
+		return nil, true, fmt.Errorf("GGUF tensor %q: expected shape [%d %d %d], got %v", name, cfg.NumExperts, rows, cols, t.shape)
+	}
+	out := make([]namedTensor, cfg.NumExperts)
+	for e := 0; e < cfg.NumExperts; e++ {
+		et, err := sliceTensorDim0(t, e, rows, cols)
+		if err != nil {
+			return nil, true, fmt.Errorf("GGUF tensor %q expert %d: %w", name, e, err)
+		}
+		out[e] = namedTensor{
+			name: fmt.Sprintf("model.layers.%d.mlp.experts.%d.%s.weight", idx, e, kind),
+			t:    et,
+		}
+	}
+	return out, true, nil
+}
+
+type namedTensor struct {
+	name string
+	t    *tensor
+}
+
 // ggufPermutesQKRows reports whether the GGUF converter stores Q/K projection
 // rows in llama.cpp's interleaved NORM RoPE layout (as opposed to the HF
 // half-split NEOX layout used by Qwen, Phi, Gemma and OLMo 2).
 func ggufPermutesQKRows(arch string) bool {
 	switch arch {
-	case "llama", "granite", "smollm3":
+	case "llama", "granite", "smollm3", "nanbeige", "muse-glimmer":
 		return true
 	}
 	return false

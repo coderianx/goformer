@@ -365,6 +365,12 @@ func mulInPlace(dst, a, b []float32) {
 	}
 }
 
+func sigmoidInPlace(x []float32) {
+	for i, v := range x {
+		x[i] = sigmoidFloat32(v)
+	}
+}
+
 func addScaledInPlace(dst, a []float32, scale float32) {
 	if scale == 1 {
 		for i := range dst {

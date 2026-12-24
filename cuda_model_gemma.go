@@ -456,7 +456,7 @@ func (m *cudaGemmaModel) close() error {
 }
 
 func (m *cudaGemmaModel) newPagedCache(pageSize, numBlocks, maxBatch int) (pagedKVCache, error) {
-	return newCUDAPagedCache(m.ctx, pageSize, numBlocks, maxBatch, m.maxPos, m.hidden, m.inter, m.qDim, m.kvDim, len(m.layers), m.vocab, m.ropeDim/2, m.isGemma3)
+	return newCUDAPagedCache(m.ctx, pageSize, numBlocks, maxBatch, m.maxPos, m.hidden, m.inter, m.qDim, m.kvDim, len(m.layers), m.vocab, m.ropeDim/2, m.isGemma3, 0, 0, 0)
 }
 
 func (m *cudaGemmaModel) pagedPrefillChunk() int { return cudaPrefillChunk }

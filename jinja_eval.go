@@ -481,9 +481,32 @@ func (e *callExpr) eval(ctx *evalContext) (any, error) {
 		return fn(args, kwargs)
 	case *boundMethod:
 		return callMethod(fn.recv, fn.name, args, kwargs)
+	case *macroValue:
+		return fn.call(ctx, args, kwargs)
 	default:
 		return nil, fmt.Errorf("value %v is not callable", callee)
 	}
+}
+
+func (m *macroValue) call(ctx *evalContext, args []any, kwargs map[string]any) (any, error) {
+	scope := make(map[string]any, len(m.params))
+	for i, name := range m.params {
+		switch {
+		case i < len(args):
+			scope[name] = args[i]
+		case kwargs != nil && kwargs[name] != nil:
+			scope[name] = kwargs[name]
+		default:
+			scope[name] = undefinedValue{name: name}
+		}
+	}
+	ctx.push(scope)
+	defer ctx.pop()
+	var sb strings.Builder
+	if err := renderNodes(&sb, ctx, m.body); err != nil {
+		return nil, err
+	}
+	return sb.String(), nil
 }
 
 func callBuiltinVar(ctx *evalContext, name string) (any, bool) {

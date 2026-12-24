@@ -57,9 +57,14 @@ func evalTestName(name string, v any, args []any) (bool, error) {
 			return false, fmt.Errorf("test %q requires an argument", name)
 		}
 		return compareOrdered(v, args[0], "<")
+	case "sameas", "same":
+		if len(args) < 1 {
+			return false, fmt.Errorf("test %q requires an argument", name)
+		}
+		return valuesEqual(v, args[0]), nil
 	}
 	t := &testExpr{name: name}
-	return evalTest(t, v)
+	return evalTest(t, v, args)
 }
 
 func testIn(v, container any) (bool, error) {
@@ -109,9 +114,14 @@ func compareOrdered(a, b any, op string) (bool, error) {
 	return false, fmt.Errorf("cannot compare %v %s %v", a, op, b)
 }
 
-func evalTest(t *testExpr, v any) (bool, error) {
+func evalTest(t *testExpr, v any, args []any) (bool, error) {
 	var res bool
 	switch t.name {
+	case "sameas", "same":
+		if len(args) < 1 {
+			return false, fmt.Errorf("test %q requires an argument", t.name)
+		}
+		res = valuesEqual(v, args[0])
 	case "defined":
 		res = !isUndefined(v)
 	case "undefined":
@@ -181,7 +191,11 @@ func (e *testExpr) eval(ctx *evalContext) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return evalTest(e, v)
+	args, _, err := evalArgs(ctx, e.args)
+	if err != nil {
+		return nil, err
+	}
+	return evalTest(e, v, args)
 }
 
 func (e *binaryExpr) eval(ctx *evalContext) (any, error) {

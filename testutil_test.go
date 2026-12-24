@@ -156,15 +156,21 @@ func writeSyntheticModelDir(t *testing.T, family, dtype string) string {
 
 	headDim := 12
 	isGemma := family == "gemma2" || family == "gemma3cg"
-	if family == "qwen3" || family == "gemma3cg" || family == "phi3" {
+	if family == "qwen3" || family == "qwen3_moe" || family == "nanbeige" || family == "minimax_m2" || family == "muse_glimmer" || family == "gemma3cg" || family == "phi3" {
 		headDim = 16 // deliberately differs from hidden_size/num_attention_heads
 	}
+	const moeExperts = 4
+	const moeTopK = 2
+	const moeInter = 24
 	qDim := synthHeads * headDim
 	kvDim := synthKV * headDim
 
 	prefix := "model."
 	if family == "gemma3cg" {
 		prefix = "language_model.model."
+	}
+	if family == "muse_glimmer" {
+		prefix = "model.language_model."
 	}
 	var entries []stEntry
 	add := func(suffix string, shape []int, vals []float32) {
@@ -176,21 +182,31 @@ func writeSyntheticModelDir(t *testing.T, family, dtype string) string {
 		}
 		return randVec(n, 1, 0.1)
 	}
+	layerNormVec := func(n int) []float32 {
+		if isGemma || family == "muse_glimmer" {
+			return randVec(n, 0, 0.1) // centered norms use (1 + weight)
+		}
+		return randVec(n, 1, 0.1)
+	}
 
 	add("embed_tokens.weight", []int{synthVocab, synthHidden}, randMat(synthVocab, synthHidden, 0.08))
 	add("norm.weight", []int{synthHidden}, normVec(synthHidden))
 	for i := 0; i < synthLayers; i++ {
 		p := "layers." + itoa(i) + "."
 		if family != "olmo2" {
-			add(p+"input_layernorm.weight", []int{synthHidden}, normVec(synthHidden))
+			add(p+"input_layernorm.weight", []int{synthHidden}, layerNormVec(synthHidden))
 		}
-		add(p+"post_attention_layernorm.weight", []int{synthHidden}, normVec(synthHidden))
+		add(p+"post_attention_layernorm.weight", []int{synthHidden}, layerNormVec(synthHidden))
 		if family == "olmo2" {
-			add(p+"post_feedforward_layernorm.weight", []int{synthHidden}, normVec(synthHidden))
+			add(p+"post_feedforward_layernorm.weight", []int{synthHidden}, layerNormVec(synthHidden))
+		}
+		if family == "muse_glimmer" {
+			add(p+"pre_feedforward_layernorm.weight", []int{synthHidden}, layerNormVec(synthHidden))
+			add(p+"post_feedforward_layernorm.weight", []int{synthHidden}, layerNormVec(synthHidden))
 		}
 		if isGemma {
-			add(p+"pre_feedforward_layernorm.weight", []int{synthHidden}, normVec(synthHidden))
-			add(p+"post_feedforward_layernorm.weight", []int{synthHidden}, normVec(synthHidden))
+			add(p+"pre_feedforward_layernorm.weight", []int{synthHidden}, layerNormVec(synthHidden))
+			add(p+"post_feedforward_layernorm.weight", []int{synthHidden}, layerNormVec(synthHidden))
 		}
 		if family == "phi3" {
 			// Phi-3/Phi-4 use fused qkv_proj and gate_up_proj weights.
@@ -208,16 +224,43 @@ func writeSyntheticModelDir(t *testing.T, family, dtype string) string {
 				add(p+"self_attn.k_proj.bias", []int{kvDim}, randVec(kvDim, 0, 0.02))
 				add(p+"self_attn.v_proj.bias", []int{kvDim}, randVec(kvDim, 0, 0.02))
 			}
-			if family == "qwen3" || family == "gemma3cg" {
+			if family == "qwen3" || family == "qwen3_moe" || family == "gemma3cg" {
 				add(p+"self_attn.q_norm.weight", []int{headDim}, normVec(headDim))
 				add(p+"self_attn.k_norm.weight", []int{headDim}, normVec(headDim))
 			} else if family == "olmo2" {
 				add(p+"self_attn.q_norm.weight", []int{qDim}, normVec(qDim))
 				add(p+"self_attn.k_norm.weight", []int{kvDim}, normVec(kvDim))
+			} else if family == "minimax_m2" {
+				// MiniMax-M2 uses full-width Q/K RMSNorm weights.
+				add(p+"self_attn.q_norm.weight", []int{qDim}, normVec(qDim))
+				add(p+"self_attn.k_norm.weight", []int{kvDim}, normVec(kvDim))
 			}
-			add(p+"mlp.gate_proj.weight", []int{synthInter, synthHidden}, randMat(synthInter, synthHidden, 0.06))
-			add(p+"mlp.up_proj.weight", []int{synthInter, synthHidden}, randMat(synthInter, synthHidden, 0.06))
-			add(p+"mlp.down_proj.weight", []int{synthHidden, synthInter}, randMat(synthHidden, synthInter, 0.06))
+			if family == "muse_glimmer" {
+				add(p+"self_attn.gate_proj.weight", []int{qDim, synthHidden}, randMat(qDim, synthHidden, 0.06))
+			}
+			if family == "qwen3_moe" {
+				add(p+"mlp.gate.weight", []int{moeExperts, synthHidden}, randMat(moeExperts, synthHidden, 0.1))
+				for e := 0; e < moeExperts; e++ {
+					ep := p + "mlp.experts." + itoa(e) + "."
+					add(ep+"gate_proj.weight", []int{moeInter, synthHidden}, randMat(moeInter, synthHidden, 0.06))
+					add(ep+"up_proj.weight", []int{moeInter, synthHidden}, randMat(moeInter, synthHidden, 0.06))
+					add(ep+"down_proj.weight", []int{synthHidden, moeInter}, randMat(synthHidden, moeInter, 0.06))
+				}
+			} else if family == "minimax_m2" {
+				// Official MiniMax-M2 safetensors layout (BF16/FP32 variant).
+				add(p+"block_sparse_moe.gate.weight", []int{moeExperts, synthHidden}, randMat(moeExperts, synthHidden, 0.1))
+				add(p+"block_sparse_moe.e_score_correction_bias", []int{moeExperts}, randVec(moeExperts, 0, 0.05))
+				for e := 0; e < moeExperts; e++ {
+					ep := p + "block_sparse_moe.experts." + itoa(e) + "."
+					add(ep+"w1.weight", []int{moeInter, synthHidden}, randMat(moeInter, synthHidden, 0.06))
+					add(ep+"w3.weight", []int{moeInter, synthHidden}, randMat(moeInter, synthHidden, 0.06))
+					add(ep+"w2.weight", []int{synthHidden, moeInter}, randMat(synthHidden, moeInter, 0.06))
+				}
+			} else {
+				add(p+"mlp.gate_proj.weight", []int{synthInter, synthHidden}, randMat(synthInter, synthHidden, 0.06))
+				add(p+"mlp.up_proj.weight", []int{synthInter, synthHidden}, randMat(synthInter, synthHidden, 0.06))
+				add(p+"mlp.down_proj.weight", []int{synthHidden, synthInter}, randMat(synthHidden, synthInter, 0.06))
+			}
 		}
 	}
 	textConfig := map[string]any{
@@ -254,6 +297,75 @@ func writeSyntheticModelDir(t *testing.T, family, dtype string) string {
 		textConfig["model_type"] = "qwen3"
 		textConfig["rope_theta"] = 1000000.0
 		config = textConfig
+	case "qwen3_moe":
+		textConfig["architectures"] = []string{"Qwen3MoeForCausalLM"}
+		textConfig["model_type"] = "qwen3_moe"
+		textConfig["rope_theta"] = 1000000.0
+		textConfig["tie_word_embeddings"] = false
+		textConfig["num_experts"] = moeExperts
+		textConfig["num_experts_per_tok"] = moeTopK
+		textConfig["moe_intermediate_size"] = moeInter
+		textConfig["decoder_sparse_step"] = 1
+		textConfig["mlp_only_layers"] = []int{}
+		textConfig["norm_topk_prob"] = true
+		config = textConfig
+		entries = append(entries, stEntry{name: "lm_head.weight", shape: []int{synthVocab, synthHidden}, vals: randMat(synthVocab, synthHidden, 0.06)})
+	case "nanbeige":
+		textConfig["architectures"] = []string{"NanbeigeForCausalLM"}
+		textConfig["model_type"] = "nanbeige"
+		textConfig["tie_word_embeddings"] = false
+		textConfig["rope_theta"] = 120000000.0
+		textConfig["num_loops"] = 2
+		textConfig["skip_loop_final_norm"] = false
+		config = textConfig
+		entries = append(entries, stEntry{name: "lm_head.weight", shape: []int{synthVocab, synthHidden}, vals: randMat(synthVocab, synthHidden, 0.06)})
+	case "minimax_m2":
+		textConfig["architectures"] = []string{"MiniMaxM2ForCausalLM"}
+		textConfig["model_type"] = "minimax_m2"
+		textConfig["tie_word_embeddings"] = false
+		textConfig["rope_theta"] = 5000000.0
+		textConfig["intermediate_size"] = moeInter
+		textConfig["rotary_dim"] = headDim / 2
+		textConfig["num_local_experts"] = moeExperts
+		textConfig["num_experts_per_tok"] = moeTopK
+		textConfig["scoring_func"] = "sigmoid"
+		textConfig["use_routing_bias"] = true
+		config = textConfig
+		entries = append(entries, stEntry{name: "lm_head.weight", shape: []int{synthVocab, synthHidden}, vals: randMat(synthVocab, synthHidden, 0.06)})
+	case "muse_glimmer":
+		textCfg := map[string]any{
+			"model_type":              "muse_glimmer_text",
+			"hidden_size":             synthHidden,
+			"intermediate_size":       synthInter,
+			"num_hidden_layers":       synthLayers,
+			"num_attention_heads":     synthHeads,
+			"num_key_value_heads":     synthKV,
+			"head_dim":                headDim,
+			"vocab_size":              synthVocab,
+			"max_position_embeddings": synthMaxPos,
+			"rms_norm_eps":            1e-5,
+			"post_norm_eps":           1e-8,
+			"rope_parameters":         map[string]any{"rope_theta": 500000.0, "rope_type": "default"},
+			"sliding_window":          4,
+			"layer_types":             []string{"sliding_attention", "full_attention"},
+			"layer_rope_theta":        []float64{500000, 0},
+			"qk_scale_factor":         3.87,
+			"output_multiplier":       0.5,
+			"final_logit_softcapping": 20.0,
+			"hidden_activation":       "silu",
+			"tie_word_embeddings":     false,
+			"attention_bias":          false,
+		}
+		config = map[string]any{
+			"architectures": []string{"MuseGlimmerForConditionalGeneration"},
+			"model_type":    "muse_glimmer",
+			"bos_token_id":  258,
+			"eos_token_id":  319,
+			"pad_token_id":  0,
+			"text_config":   textCfg,
+		}
+		entries = append(entries, stEntry{name: "lm_head.weight", shape: []int{synthVocab, synthHidden}, vals: randMat(synthVocab, synthHidden, 0.06)})
+		entries = append(entries, stEntry{name: "model.vision_tower.dummy.weight", shape: []int{2, 2}, vals: []float32{1, 2, 3, 4}})
 	case "gemma2":
 		textConfig["architectures"] = []string{"Gemma2ForCausalLM"}
 		textConfig["model_type"] = "gemma2"

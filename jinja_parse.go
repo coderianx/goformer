@@ -37,6 +37,18 @@ type setNode struct {
 	value exprNode
 }
 
+type macroNode struct {
+	name   string
+	params []string
+	body   []tmplNode
+}
+
+type macroValue struct {
+	name   string
+	params []string
+	body   []tmplNode
+}
+
 type templateAST struct {
 	nodes []tmplNode
 }
@@ -119,6 +131,12 @@ func (p *tmplParser) parseBlock(stops []string) ([]tmplNode, string, error) {
 				nodes = append(nodes, n)
 			case "set":
 				n, err := p.parseSet()
+				if err != nil {
+					return nil, "", err
+				}
+				nodes = append(nodes, n)
+			case "macro":
+				n, err := p.parseMacro(stmt)
 				if err != nil {
 					return nil, "", err
 				}
@@ -298,6 +316,39 @@ func splitTopLevelIf(s string) (before, after string, ok bool) {
 	return s, "", false
 }
 
+func (p *tmplParser) parseMacro(stmt string) (*macroNode, error) {
+	rest := strings.TrimSpace(strings.TrimPrefix(stmt, "macro"))
+	open := strings.IndexByte(rest, '(')
+	close := strings.LastIndexByte(rest, ')')
+	if open <= 0 || close < open || strings.TrimSpace(rest[close+1:]) != "" {
+		return nil, fmt.Errorf("invalid macro signature %q", stmt)
+	}
+	name := strings.TrimSpace(rest[:open])
+	params := []string{}
+	if argStr := strings.TrimSpace(rest[open+1 : close]); argStr != "" {
+		for _, part := range strings.Split(argStr, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			if eq := strings.IndexByte(part, '='); eq >= 0 {
+				return nil, fmt.Errorf("macro %s: default arguments are not supported", name)
+			}
+			params = append(params, part)
+		}
+	}
+	p.pos++
+	body, stop, err := p.parseBlock([]string{"endmacro"})
+	if err != nil {
+		return nil, err
+	}
+	if stop == "" {
+		return nil, fmt.Errorf("unclosed macro %q", name)
+	}
+	p.pos++ // consume endmacro
+	return &macroNode{name: name, params: params, body: body}, nil
+}
+
 func (p *tmplParser) parseSet() (*setNode, error) {
 	line := p.toks[p.pos].line
 	kw, rest := firstKeyword(p.toks[p.pos].text)
@@ -428,6 +479,7 @@ type testExpr struct {
 	x      exprNode
 	name   string
 	negate bool
+	args   []callArg
 }
 
 type listExpr struct{ items []exprNode }
@@ -506,6 +558,26 @@ func (p *exprParser) expectIdent() (string, error) {
 	}
 	p.next()
 	return t.text, nil
+}
+
+func (p *exprParser) testArgStarts() bool {
+	t := p.cur()
+	switch t.kind {
+	case exprNumber, exprString:
+		return true
+	case exprIdent:
+		switch t.text {
+		case "and", "or", "not", "in", "is", "if", "else", "elif", "for", "endfor", "endif", "endmacro":
+			return false
+		}
+		return true
+	case exprOp:
+		switch t.text {
+		case "(", "[", "-", "+":
+			return true
+		}
+	}
+	return false
 }
 
 func (p *exprParser) parseConditional() (exprNode, error) {
@@ -613,7 +685,20 @@ func (p *exprParser) parseComparison() (exprNode, error) {
 			if err != nil {
 				return nil, fmt.Errorf("expected test name after 'is': %w", err)
 			}
-			l = &testExpr{x: l, name: name, negate: negate}
+			var targs []callArg
+			if p.acceptOp("(") {
+				targs, err = p.parseCallArgs()
+				if err != nil {
+					return nil, err
+				}
+			} else if p.testArgStarts() {
+				arg, err := p.parseUnary()
+				if err != nil {
+					return nil, err
+				}
+				targs = append(targs, callArg{val: arg})
+			}
+			l = &testExpr{x: l, name: name, negate: negate, args: targs}
 			continue
 		}
 		break

@@ -39,6 +39,7 @@ type cpuPagedCache struct {
 	gate, up   []float32
 	kTmp, vTmp []float32
 	scores     []float32
+	moe        moeCPUScratch
 }
 
 func newCPUPagedCache(pageSize, numBlocks, maxBatch, maxPos, hidden, inter, qDim, kvDim, layers int) (*cpuPagedCache, error) {
@@ -186,7 +187,14 @@ func (m *denseModel) densePagedInv(item int, pos int, longRope []bool) ([]float6
 }
 
 func (m *denseModel) newPagedCache(pageSize, numBlocks, maxBatch int) (pagedKVCache, error) {
-	return newCPUPagedCache(pageSize, numBlocks, maxBatch, m.maxPos, m.hidden, m.inter, m.qDim, m.kvDim, len(m.layers))
+	c, err := newCPUPagedCache(pageSize, numBlocks, maxBatch, m.maxPos, m.hidden, m.scratchInter, m.qDim, m.kvDim, len(m.layers))
+	if err != nil {
+		return nil, err
+	}
+	if m.moe {
+		c.moe.init(maxBatch, m.numExperts, m.topK, m.moeInter, m.hidden)
+	}
+	return c, nil
 }
 
 func (m *denseModel) pagedPrefillChunk() int { return cpuPrefillChunk }
@@ -200,6 +208,9 @@ func writeDenseLogit(dst []float32, m *denseModel, hidden []float32) {
 	}
 	if m.logitsScaling != 0 && m.logitsScaling != 1 {
 		scaleInPlace(dst, 1/m.logitsScaling)
+	}
+	if m.logitsMultiplier != 0 && m.logitsMultiplier != 1 {
+		scaleInPlace(dst, m.logitsMultiplier)
 	}
 	if m.finalSoftcap > 0 {
 		cap := m.finalSoftcap
@@ -236,8 +247,17 @@ func (m *denseModel) forwardPaged(cache pagedKVCache, tokens, positions []int, p
 	for ti := 0; ti < C; ti++ {
 		m.embed.copyRowTo(tokens[ti], c.x[ti*m.hidden:(ti+1)*m.hidden], m.embedScale)
 	}
+	if m.embedNorm {
+		for ti := 0; ti < C; ti++ {
+			x := c.x[ti*m.hidden : (ti+1)*m.hidden]
+			rmsNorm(x, nil, x, m.normEps, false)
+		}
+	}
 	for li := range m.layers {
 		l := &m.layers[li]
+		if m.loops > 1 && !m.skipLoopFinalNorm && li > 0 && li%m.physLayers == 0 {
+			rmsNormRows(c.x[:hC], m.norm, c.x[:hC], C, m.hidden, m.normEps, false)
+		}
 		window := 0
 		if l.isSliding {
 			window = l.window
@@ -249,14 +269,22 @@ func (m *denseModel) forwardPaged(cache pagedKVCache, tokens, positions []int, p
 			rmsNormRows(c.kTmp[:kvC], l.kNorm, c.kTmp[:kvC], C, m.kvDim, m.normEps, false)
 			matmulCPU(l.vW, c.x[:hC], nil, c.vTmp[:kvC], m.kvDim, m.hidden, C)
 		} else {
-			rmsNormRows(c.x[:hC], l.inputNorm, c.xn[:hC], C, m.hidden, m.normEps, false)
+			rmsNormRows(c.x[:hC], l.inputNorm, c.xn[:hC], C, m.hidden, m.normEps, m.centeredNorms)
 			matmulCPU(l.qW, c.xn[:hC], l.qB, c.q[:qC], m.qDim, m.hidden, C)
 			if m.qkNorm {
-				rmsNormHeadsRows(c.q[:qC], l.qNorm, m.numHeads, m.headDim, C, m.normEps, false)
+				if m.qkNormFullWidth {
+					rmsNormRows(c.q[:qC], l.qNorm, c.q[:qC], C, m.qDim, m.normEps, false)
+				} else {
+					rmsNormHeadsRows(c.q[:qC], l.qNorm, m.numHeads, m.headDim, C, m.normEps, false)
+				}
 			}
 			matmulCPU(l.kW, c.xn[:hC], l.kB, c.kTmp[:kvC], m.kvDim, m.hidden, C)
 			if m.qkNorm {
-				rmsNormHeadsRows(c.kTmp[:kvC], l.kNorm, m.numKV, m.headDim, C, m.normEps, false)
+				if m.qkNormFullWidth {
+					rmsNormRows(c.kTmp[:kvC], l.kNorm, c.kTmp[:kvC], C, m.kvDim, m.normEps, false)
+				} else {
+					rmsNormHeadsRows(c.kTmp[:kvC], l.kNorm, m.numKV, m.headDim, C, m.normEps, false)
+				}
 			}
 			matmulCPU(l.vW, c.xn[:hC], l.vB, c.vTmp[:kvC], m.kvDim, m.hidden, C)
 		}
@@ -275,6 +303,11 @@ func (m *denseModel) forwardPaged(cache pagedKVCache, tokens, positions []int, p
 		if err := cpuPagedAttention(c.q[:qC], c.attn[:qC], c, li, pageTables, positions, C, m.numHeads, m.numKV, m.headDim, m.qDim, window, m.attnScale, 0, c.scores); err != nil {
 			return err
 		}
+		if l.attnGateW != nil {
+			matmulCPU(l.attnGateW, c.xn[:hC], nil, c.q[:qC], m.qDim, m.hidden, C)
+			sigmoidInPlace(c.q[:qC])
+			mulInPlace(c.attn[:qC], c.attn[:qC], c.q[:qC])
+		}
 		matmulCPU(l.oW, c.attn[:qC], nil, c.tmp[:hC], m.hidden, m.qDim, C)
 		if m.olmo2 {
 			rmsNormRows(c.tmp[:hC], l.attnOutNorm, c.tmp[:hC], C, m.hidden, m.normEps, false)
@@ -287,13 +320,24 @@ func (m *denseModel) forwardPaged(cache pagedKVCache, tokens, positions []int, p
 			rmsNormRows(c.tmp[:hC], l.ffnOutNorm, c.tmp[:hC], C, m.hidden, m.normEps, false)
 			addInPlace(c.x[:hC], c.tmp[:hC])
 		} else {
+			if m.attnOutNorm {
+				rmsNormRows(c.tmp[:hC], l.attnOutNorm, c.tmp[:hC], C, m.hidden, m.postNormEps, m.centeredNorms)
+			}
 			addScaledInPlace(c.x[:hC], c.tmp[:hC], m.residualMultiplier)
-			rmsNormRows(c.x[:hC], l.postAttnNorm, c.xn[:hC], C, m.hidden, m.normEps, false)
+			rmsNormRows(c.x[:hC], l.postAttnNorm, c.xn[:hC], C, m.hidden, m.normEps, m.centeredNorms)
+			if l.isMoE {
+				moeOut := m.moeMLPBatchCPU(c.xn[:hC], C, l, &c.moe)
+				addScaledInPlace(c.x[:hC], moeOut, m.residualMultiplier)
+				continue
+			}
 			matmulCPU(l.gateW, c.xn[:hC], nil, c.gate[:interC], m.inter, m.hidden, C)
 			matmulCPU(l.upW, c.xn[:hC], nil, c.up[:interC], m.inter, m.hidden, C)
 			applyActivation(c.gate[:interC], m.act)
 			mulInPlace(c.gate[:interC], c.gate[:interC], c.up[:interC])
 			matmulCPU(l.downW, c.gate[:interC], nil, c.tmp[:hC], m.hidden, m.inter, C)
+			if m.ffnOutNorm {
+				rmsNormRows(c.tmp[:hC], l.ffnOutNorm, c.tmp[:hC], C, m.hidden, m.postNormEps, m.centeredNorms)
+			}
 			addScaledInPlace(c.x[:hC], c.tmp[:hC], m.residualMultiplier)
 		}
 	}

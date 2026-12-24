@@ -2,6 +2,61 @@
 
 All notable changes to Goformer are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-12-24
+
+### Added
+
+- **Nanbeige 4.3 (`NanbeigeForCausalLM`, `nanbeige`) on CPU and CUDA**:
+  - Dense Qwen/Llama-style decoder (SwiGLU, RMSNorm, GQA, RoPE, no QK norm) with looped layers: `num_loops` (or `len(loop_loss_weights)+1`) logical passes over shared physical weights, per-loop KV cache slots, output norm between loops unless `skip_loop_final_norm` is set, and `num_loops`/`skip_loop_final_norm` GGUF metadata.
+  - GGUF `nanbeige` uses NORM RoPE layout (Q/K rows un-permuted), standard dense tensor names, and SentencePiece-style `llama` metadata tokenizer reconstruction (Metaspace + Strip). Real tokenizer/chat template smoke-tested against `Nanbeige/Nanbeige4.3-3B`.
+- **MiniMax-M2 (`MiniMaxM2ForCausalLM`, `minimax_m2`) on CPU and CUDA**:
+  - All-MoE decoder with sigmoid routing (`scores = sigmoid(router_logits)`), top-k selection on `scores + e_score_correction_bias`, and normalization of selected sigmoid weights; full-width Q/K RMSNorm (`q_norm`/`k_norm` over the entire projection); partial RoPE via `rotary_dim/head_dim`; supports `mlp.e_score_correction_bias` (and official `block_sparse_moe.*` safetensors aliases for router/experts/bias).
+  - GGUF `minimax-m2`: reads `expert_count`, `expert_used_count`, `expert_feed_forward_length`, `expert_gating_func` (softmax/sigmoid), `rope.dimension_count`; maps `ffn_gate_inp.weight` to the router, splits packed 3D `ffn_*_exps` expert tensors into zero-copy per-expert views, maps `exp_probs_b.bias` to the routing correction bias, and adds the `minimax-m2` tokenizer pre-tokenizer preset (NFC + o200k-style Split Removed/invert + ByteLevel). Real tokenizer/chat template smoke-tested against `MiniMaxAI/MiniMax-M2`.
+- **Muse Glimmer (`MuseGlimmerForConditionalGeneration`, `muse_glimmer`) text decoder on CPU and CUDA**:
+  - Loads only the language-model part (`model.language_model.*` + root `lm_head`), ignoring vision weights. Implements centered layer norms (`1 + weight`) with separate `post_norm_eps`, weightless embedding RMSNorm, weightless per-head QK RMSNorm with `qk_scale_factor` folded into Q weights (synthesized for safetensors, loaded from GGUF `attn_q_norm`/`attn_k_norm`), sigmoid attention output gate (`self_attn.gate_proj`), sliding-window/RoPE vs full-attention/NoPE layers (`layer_types`/`layer_rope_theta`), and logits multiplied by `output_multiplier` before the final tanh softcap.
+  - GGUF `muse-glimmer`: reads `sliding_window_pattern` (bool array), `final_logit_softcapping`, `logit_scale`; maps `ffn_norm` → pre-FFN norm, `post_attention_norm`/`post_ffw_norm` → post norms, `attn_gate` → attention gate; uses conversion-folded centered norms and NORM-layout Q/K un-permutation; adds the `inkling2` tokenizer pre-tokenizer preset. Real tokenizer/chat template smoke-tested against `meta-models/Muse-Glimmer-1.5-30B`.
+- **Jinja and tokenizer additions**:
+  - `{% macro name(params) %}...{% endmacro %}` definitions/calls (with loops, namespaces and nested macro calls), parenthesized and unparenthesized test arguments, `sameas`/`same` tests, and `sort`/`unique` filters (with `case_sensitive`/`reverse` support).
+  - CUDA `k_sigmoid` kernel and launch wrapper; PTX regenerated.
+- **Tests**:
+  - Synthetic safetensors and synthetic GGUF (quantized, mixed Q4_K/Q8_0, packed experts, folded norms, NORM-layout permutation) coverage for Nanbeige, MiniMax-M2 and Muse Glimmer on CPU/CUDA, including greedy generation, chat, Engine parity and CPU/CUDA logit parity.
+  - Config parsing tests for all three families, sigmoid+bias routing unit test, new GGUF pre-tokenizer preset/fallback tests, and Jinja macro/sameas/sort/unique tests.
+
+### Changed
+
+- Generalized the dense model/CUDA paths for loops, centered norms, per-layer sliding/NoPE selection, full-width Q/K norm, attention output gates, embedding norms, logits multipliers and configurable MoE routing; CPU/CUDA run states and paged caches reuse the same scratch for all new features. Added MiniMax safetensors tensor aliases and GGUF metadata/tensor mapping for the new architectures.
+- Version bumped to `0.8.0`; README, architecture guide and contributing guide updated with the three families, GGUF mapping, tokenizer presets, Jinja macros and limitations.
+
+### Verified
+
+- `go test ./...`, `go test -race ./...`, `CGO_ENABLED=0 go test ./...` and `go vet ./...` pass on CPU and CUDA (RTX 4060 Laptop, sm_89).
+- Synthetic Nanbeige (2 loops), MiniMax-M2 (sigmoid+bias routing, full-width QK norm, partial RoPE) and Muse Glimmer (centered norms, gate, sliding/NoPE, logit multiplier) safetensors/GGUF CPU/CUDA logits match on the test prompts; greedy generation and Engine outputs match. No full real-model logits were benchmarked for these large checkpoints; real tokenizer files and chat templates were loaded and rendered successfully.
+
+## [0.7.0] - 2026-12-24
+
+### Added
+
+- **Qwen3-MoE (`Qwen3MoeForCausalLM`, `qwen3_moe`) on CPU and CUDA**:
+  - Config parsing for `num_experts`, `num_experts_per_tok`, `moe_intermediate_size`, `decoder_sparse_step`, `mlp_only_layers` and `norm_topk_prob`, with validation and per-layer MoE/dense selection (`layerUsesMoE`). Qwen3 attention (GQA, per-head Q/K RMSNorm, RoPE) is shared with the dense Qwen3 path.
+  - Sparse routing (`moeSoftmaxTopK`): float32 softmax over router logits, top-k selection with deterministic lower-index tie breaking, optional top-k weight normalization, and per-expert SwiGLU MLPs (`mlp.experts.E.{gate,up,down}_proj.weight`, `mlp.gate.weight`). Layers listed in `mlp_only_layers` or skipped by `decoder_sparse_step` keep the dense MLP.
+  - CPU: grouped-expert execution for decode, batched prefill and paged Engine batches; tokens routed to the same expert share weight rows via `matmulCPU`; scratch buffers are reused per run state/prefill/paged cache; quantized GGUF expert weights stay memory-mapped and use direct blockwise dot products.
+  - CUDA: expert weights uploaded as bf16 or compressed quantized blocks; batched router projection followed by host top-k routing, `k_gather_cols` gather of routed token columns, existing bf16/quantized linear kernels for gate/up/down projections, and new `k_zero` + `k_moe_scatter_add` kernels for weighted accumulation into the token output. MoE scratch is allocated per run state and paged cache; the paged continuous-batching Engine works with MoE layers. `cuda_kernels.ptx` regenerated and `cudaKernelNames` updated.
+  - GGUF `qwen3moe`: metadata `expert_count`, `expert_used_count`, `expert_feed_forward_length` (scalar or array) and optional `expert_weights_norm` (default true, matching llama.cpp); `ffn_gate_inp.weight` maps to the router; packed 3D `ffn_gate_exps`/`ffn_up_exps`/`ffn_down_exps` tensors are split into zero-copy per-expert 2D views (quantized blocks preserved); GGUF tokenizer architecture fallback added for `qwen3moe`.
+- **Tests**:
+  - Synthetic Qwen3-MoE safetensors model (4 experts, top-2, normalized weights, untied `lm_head`) added to the shared model/engine/CUDA test matrices (generation, chat, Engine parity, CPU/CUDA logits).
+  - Synthetic Qwen3-MoE GGUF with packed 3D experts in mixed Q4_K/Q8_0 quant formats: CPU/CUDA load, logits, greedy generation and Engine parity.
+  - Config/layer-selection/top-k unit tests and Qwen3-MoE GGUF pre-tokenizer fallback test.
+
+### Changed
+
+- `denseModel`/`cudaDenseModel` gained MoE layer fields and scratch (`scratchInter` covers both dense and expert intermediate sizes); CPU run states/prefill/paged caches and CUDA run states/paged caches allocate MoE scratch when needed. `weightStoreFromGGUF` splits packed 3D expert tensors before canonical mapping.
+- Version bumped to `0.7.0`; README, architecture guide and contributing guide updated with Qwen3-MoE support, GGUF packed-expert mapping, CUDA MoE kernels and limitations.
+
+### Verified
+
+- `go test ./...`, `go test -race ./...`, `CGO_ENABLED=0 go test ./...` and `go vet ./...` pass on CPU and CUDA (RTX 4060 Laptop, sm_89).
+- Synthetic Qwen3-MoE safetensors (BF16) CPU/CUDA logits match exactly on the test prompt; GGUF mixed Q4_K/Q8_0 packed-expert checkpoint CPU/CUDA logits match within tolerance and greedy generation/Engine outputs match. No real 30B Qwen3-MoE checkpoint was benchmarked in this environment.
+
 ## [0.6.0] - 2026-12-21
 
 ### Added

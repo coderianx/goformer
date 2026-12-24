@@ -235,6 +235,47 @@ func TestStrftime(t *testing.T) {
 	}
 }
 
+func TestChatTemplateMacros(t *testing.T) {
+	tmpl := `{%- macro visible(content) -%}{% if content is string %}{{ content }}{% else %}[{{ content }}]{% endif %}{%- endmacro -%}` +
+		`{%- macro wrap(x) -%}({{ visible(x) }}){%- endmacro -%}` +
+		`{{ wrap(messages[0].content) }}|{{ wrap(messages[1].content) }}`
+	msgs := []Message{{Role: "user", Content: "hi"}, {Role: "assistant", Content: "ok"}}
+	got, err := renderTemplateForTest(t, tmpl, msgs)
+	if err != nil {
+		t.Fatalf("macro template: %v", err)
+	}
+	if got != "(hi)|(ok)" {
+		t.Fatalf("macro render = %q, want %q", got, "(hi)|(ok)")
+	}
+	// Macros can use loops, namespace state and call earlier macros.
+	tmpl2 := `{%- macro label(m) -%}{{ m.role }}:{{ m.content }}{%- endmacro -%}` +
+		`{%- set ns = namespace(n=0) -%}{%- for m in messages -%}{% set ns.n = ns.n + 1 %}{{ ns.n }}={{ label(m) }};{%- endfor -%}`
+	got, err = renderTemplateForTest(t, tmpl2, msgs)
+	if err != nil {
+		t.Fatalf("macro loop template: %v", err)
+	}
+	if got != "1=user:hi;2=assistant:ok;" {
+		t.Fatalf("macro loop render = %q", got)
+	}
+	if _, err := renderTemplateForTest(t, `{% macro bad(x, y=1) %}{% endmacro %}`, msgs); err == nil {
+		t.Error("macro with default argument was accepted")
+	}
+	if _, err := renderTemplateForTest(t, `{% macro broken(x) %}no end`, msgs); err == nil {
+		t.Error("unclosed macro was accepted")
+	}
+}
+
+func TestChatTemplateMuseHelpers(t *testing.T) {
+	tmpl := `{{ d is not sameas false }}|{{ d is sameas false }}|{{ ['b','A','a']|unique(case_sensitive=false)|sort(case_sensitive=false)|join(',') }}`
+	got, err := renderTemplateForTest(t, tmpl, nil, WithTemplateVariable("d", false))
+	if err != nil {
+		t.Fatalf("template: %v", err)
+	}
+	if got != "False|True|A,b" {
+		t.Fatalf("render = %q, want %q", got, "False|True|A,b")
+	}
+}
+
 func TestChatTemplateErrors(t *testing.T) {
 	msgs := []Message{{Role: "user", Content: "hi"}}
 	if _, err := renderTemplateForTest(t, `{{ raise_exception("System role not supported") }}`, msgs); err == nil || !strings.Contains(err.Error(), "System role not supported") {

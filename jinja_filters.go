@@ -192,6 +192,51 @@ func applyFilter(name string, v any, args []any, kwargs map[string]any) (any, er
 			return undefinedValue{name: "first"}, nil
 		}
 		return items[0], nil
+	case "unique":
+		items, err := toAnySlice(v)
+		if err != nil {
+			return nil, err
+		}
+		caseSensitive := true
+		if cs, ok := kwargs["case_sensitive"]; ok {
+			caseSensitive = truthy(cs)
+		}
+		var out []any
+		for _, it := range items {
+			dup := false
+			for _, prev := range out {
+				if filterValuesEqual(prev, it, caseSensitive) {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				out = append(out, it)
+			}
+		}
+		return out, nil
+	case "sort":
+		items, err := toAnySlice(v)
+		if err != nil {
+			return nil, err
+		}
+		caseSensitive := false
+		if cs, ok := kwargs["case_sensitive"]; ok {
+			caseSensitive = truthy(cs)
+		}
+		reverse := false
+		if rv, ok := kwargs["reverse"]; ok {
+			reverse = truthy(rv)
+		}
+		out := append([]any(nil), items...)
+		sort.SliceStable(out, func(i, j int) bool {
+			less := filterLess(out[i], out[j], caseSensitive)
+			if reverse {
+				return filterLess(out[j], out[i], caseSensitive)
+			}
+			return less
+		})
+		return out, nil
 	case "last":
 		items, err := toAnySlice(v)
 		if err != nil {
@@ -210,6 +255,34 @@ func applyFilter(name string, v any, args []any, kwargs map[string]any) (any, er
 	default:
 		return nil, fmt.Errorf("unsupported filter %q", name)
 	}
+}
+
+func filterValuesEqual(a, b any, caseSensitive bool) bool {
+	if !caseSensitive {
+		as, aok := a.(string)
+		bs, bok := b.(string)
+		if aok && bok {
+			return strings.EqualFold(as, bs)
+		}
+	}
+	return valuesEqual(a, b)
+}
+
+func filterLess(a, b any, caseSensitive bool) bool {
+	if af, _, aok := toNumber(a); aok {
+		if bf, _, bok := toNumber(b); bok {
+			return af < bf
+		}
+	}
+	as, aok := a.(string)
+	bs, bok := b.(string)
+	if aok && bok {
+		if !caseSensitive {
+			as, bs = strings.ToLower(as), strings.ToLower(bs)
+		}
+		return as < bs
+	}
+	return toOutputString(a) < toOutputString(b)
 }
 
 func toJSON(v any, indent int) (string, error) {

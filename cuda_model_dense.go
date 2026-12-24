@@ -19,9 +19,20 @@ type cudaDenseLayer struct {
 
 	gateW, upW, downW cudaMatrix
 
+	isMoE          bool
+	routerW        cudaMatrix
+	routerBiasHost []float32
+	experts        []cudaMoeExpert
+
+	attnGateW cudaMatrix
+
 	noRope    bool
 	isSliding bool
 	window    int
+}
+
+type cudaMoeExpert struct {
+	gateW, upW, downW cudaMatrix
 }
 
 type cudaDenseModel struct {
@@ -37,6 +48,7 @@ type cudaDenseModel struct {
 	hidden, inter, vocab, maxPos int
 	headDim, numHeads, numKV     int
 	qDim, kvDim, ropeDim         int
+	scratchInter                 int
 
 	ropeInv           []float64
 	ropeAttnScale     float32
@@ -53,6 +65,24 @@ type cudaDenseModel struct {
 	olmo2              bool
 	residualMultiplier float32
 	logitsScaling      float32
+
+	moe          bool
+	moeRouting   string
+	numExperts   int
+	topK         int
+	moeInter     int
+	normTopKProb bool
+
+	loops             int
+	physLayers        int
+	skipLoopFinalNorm bool
+	qkNormFullWidth   bool
+	centeredNorms     bool
+	postNormEps       float32
+	attnOutNorm       bool
+	ffnOutNorm        bool
+	embedNorm         bool
+	logitsMultiplier  float32
 }
 
 func estimateDenseWeightBytes(m *denseModel) int64 {
@@ -67,11 +97,25 @@ func estimateDenseWeightBytes(m *denseModel) int64 {
 		return int64(t.shape[0]) * int64(t.shape[1]) * 2
 	}
 	vec := func(n int) int64 { return int64(n) * 4 }
-	for i := range m.layers {
+	phys := m.physLayers
+	if phys <= 0 || phys > len(m.layers) {
+		phys = len(m.layers)
+	}
+	for i := 0; i < phys; i++ {
 		l := &m.layers[i]
 		bytes += vec(m.hidden) * 2
 		bytes += mat(l.qW) + mat(l.kW) + mat(l.vW) + mat(l.oW)
-		bytes += mat(l.gateW) + mat(l.upW) + mat(l.downW)
+		if l.isMoE {
+			bytes += mat(l.routerW)
+			for j := range l.experts {
+				bytes += mat(l.experts[j].gateW) + mat(l.experts[j].upW) + mat(l.experts[j].downW)
+			}
+		} else {
+			bytes += mat(l.gateW) + mat(l.upW) + mat(l.downW)
+		}
+		if l.attnGateW != nil {
+			bytes += mat(l.attnGateW)
+		}
 		bytes += vec(len(l.qB)) + vec(len(l.kB)) + vec(len(l.vB))
 		bytes += vec(len(l.qNorm)) + vec(len(l.kNorm))
 		bytes += vec(len(l.attnOutNorm)) + vec(len(l.ffnOutNorm))
@@ -93,6 +137,7 @@ func newCUDADenseModel(m *denseModel, ctx *cudaContext) (*cudaDenseModel, error)
 		qDim:               m.qDim,
 		kvDim:              m.kvDim,
 		ropeDim:            m.ropeDim,
+		scratchInter:       m.scratchInter,
 		ropeInv:            m.ropeInv,
 		ropeAttnScale:      m.ropeAttnScale,
 		ropeInvLong:        m.ropeInvLong,
@@ -107,6 +152,22 @@ func newCUDADenseModel(m *denseModel, ctx *cudaContext) (*cudaDenseModel, error)
 		olmo2:              m.olmo2,
 		residualMultiplier: m.residualMultiplier,
 		logitsScaling:      m.logitsScaling,
+		moe:                m.moe,
+		moeRouting:         m.moeRouting,
+		numExperts:         m.numExperts,
+		topK:               m.topK,
+		moeInter:           m.moeInter,
+		normTopKProb:       m.normTopKProb,
+		loops:              m.loops,
+		physLayers:         m.physLayers,
+		skipLoopFinalNorm:  m.skipLoopFinalNorm,
+		qkNormFullWidth:    m.qkNormFullWidth,
+		centeredNorms:      m.centeredNorms,
+		postNormEps:        m.postNormEps,
+		attnOutNorm:        m.attnOutNorm,
+		ffnOutNorm:         m.ffnOutNorm,
+		embedNorm:          m.embedNorm,
+		logitsMultiplier:   m.logitsMultiplier,
 	}
 	pool := newCUDAPool(ctx)
 	cm.pool = pool
@@ -139,8 +200,12 @@ func newCUDADenseModel(m *denseModel, ctx *cudaContext) (*cudaDenseModel, error)
 		if cm.norm, err = upV(m.norm); err != nil {
 			return err
 		}
+		phys := m.physLayers
+		if phys <= 0 || phys > len(m.layers) {
+			phys = len(m.layers)
+		}
 		cm.layers = make([]cudaDenseLayer, len(m.layers))
-		for i := range m.layers {
+		for i := 0; i < phys; i++ {
 			l := &m.layers[i]
 			cl := &cm.layers[i]
 			if cl.inputNorm, err = upV(l.inputNorm); err != nil {
@@ -182,18 +247,48 @@ func newCUDADenseModel(m *denseModel, ctx *cudaContext) (*cudaDenseModel, error)
 			if cl.ffnOutNorm, err = upV(l.ffnOutNorm); err != nil {
 				return err
 			}
-			if cl.gateW, err = upM(l.gateW, m.inter, m.hidden); err != nil {
-				return err
+			if l.isMoE {
+				cl.isMoE = true
+				cl.routerBiasHost = append([]float32(nil), l.routerBias...)
+				if cl.routerW, err = upM(l.routerW, m.numExperts, m.hidden); err != nil {
+					return err
+				}
+				cl.experts = make([]cudaMoeExpert, len(l.experts))
+				for e := range l.experts {
+					ex := &l.experts[e]
+					ce := &cl.experts[e]
+					if ce.gateW, err = upM(ex.gateW, m.moeInter, m.hidden); err != nil {
+						return err
+					}
+					if ce.upW, err = upM(ex.upW, m.moeInter, m.hidden); err != nil {
+						return err
+					}
+					if ce.downW, err = upM(ex.downW, m.hidden, m.moeInter); err != nil {
+						return err
+					}
+				}
+			} else {
+				if cl.gateW, err = upM(l.gateW, m.inter, m.hidden); err != nil {
+					return err
+				}
+				if cl.upW, err = upM(l.upW, m.inter, m.hidden); err != nil {
+					return err
+				}
+				if cl.downW, err = upM(l.downW, m.hidden, m.inter); err != nil {
+					return err
+				}
 			}
-			if cl.upW, err = upM(l.upW, m.inter, m.hidden); err != nil {
-				return err
-			}
-			if cl.downW, err = upM(l.downW, m.hidden, m.inter); err != nil {
-				return err
+			if l.attnGateW != nil {
+				if cl.attnGateW, err = upM(l.attnGateW, m.qDim, m.hidden); err != nil {
+					return err
+				}
 			}
 			cl.noRope = l.noRope
 			cl.isSliding = l.isSliding
 			cl.window = l.window
+		}
+		for i := phys; i < len(cm.layers); i++ {
+			cm.layers[i] = cm.layers[i%phys]
 		}
 		return nil
 	})
@@ -209,9 +304,10 @@ func (m *cudaDenseModel) maxPosition() int { return m.maxPos }
 
 func (m *cudaDenseModel) newRunState(cacheLen int) (generationState, error) {
 	return newCUDARunState(m.ctx, cudaStateDims{
-		hidden: m.hidden, inter: m.inter, qDim: m.qDim, kvDim: m.kvDim,
+		hidden: m.hidden, inter: m.scratchInter, qDim: m.qDim, kvDim: m.kvDim,
 		vocab: m.vocab, layers: len(m.layers), ropeHalf: m.ropeDim / 2,
 		cacheLimit: cacheLen,
+		numExperts: m.numExperts, moeInter: m.moeInter, topK: m.topK,
 	})
 }
 
@@ -290,6 +386,11 @@ func (m *cudaDenseModel) forwardChunk(tokens []int, startPos int, s *cudaRunStat
 			return err
 		}
 	}
+	if m.embedNorm {
+		if err := s.rmsnorm(s.x, cudaVector{}, s.x, m.hidden, C, m.normEps, false); err != nil {
+			return err
+		}
+	}
 	if err := s.prepareRope(inv, ropeScale, startPos, C, s.cosDev, s.sinDev, s.cosCPU, s.sinCPU); err != nil {
 		return err
 	}
@@ -298,6 +399,11 @@ func (m *cudaDenseModel) forwardChunk(tokens []int, startPos int, s *cudaRunStat
 	interC := m.inter * C
 	for li := range m.layers {
 		l := &m.layers[li]
+		if m.loops > 1 && !m.skipLoopFinalNorm && li > 0 && li%m.physLayers == 0 {
+			if err := s.rmsnorm(s.x, m.norm, s.x, m.hidden, C, m.normEps, false); err != nil {
+				return err
+			}
+		}
 		window := 0
 		if l.isSliding {
 			window = l.window
@@ -377,14 +483,18 @@ func (m *cudaDenseModel) forwardChunk(tokens []int, startPos int, s *cudaRunStat
 			}
 			continue
 		}
-		if err := s.rmsnorm(s.x, l.inputNorm, s.xn, m.hidden, C, m.normEps, false); err != nil {
+		if err := s.rmsnorm(s.x, l.inputNorm, s.xn, m.hidden, C, m.normEps, m.centeredNorms); err != nil {
 			return err
 		}
 		if err := s.linear(l.qW, s.xn, l.qB, s.q, C); err != nil {
 			return err
 		}
 		if m.qkNorm {
-			if err := s.rmsnormHeads(s.q, l.qNorm, m.numHeads, m.headDim, C, m.normEps, false); err != nil {
+			if m.qkNormFullWidth {
+				if err := s.rmsnorm(s.q, l.qNorm, s.q, m.qDim, C, m.normEps, false); err != nil {
+					return err
+				}
+			} else if err := s.rmsnormHeads(s.q, l.qNorm, m.numHeads, m.headDim, C, m.normEps, false); err != nil {
 				return err
 			}
 		}
@@ -398,7 +508,11 @@ func (m *cudaDenseModel) forwardChunk(tokens []int, startPos int, s *cudaRunStat
 			return err
 		}
 		if m.qkNorm {
-			if err := s.rmsnormHeads(s.kTmp, l.kNorm, m.numKV, m.headDim, C, m.normEps, false); err != nil {
+			if m.qkNormFullWidth {
+				if err := s.rmsnorm(s.kTmp, l.kNorm, s.kTmp, m.kvDim, C, m.normEps, false); err != nil {
+					return err
+				}
+			} else if err := s.rmsnormHeads(s.kTmp, l.kNorm, m.numKV, m.headDim, C, m.normEps, false); err != nil {
 				return err
 			}
 		}
@@ -420,15 +534,40 @@ func (m *cudaDenseModel) forwardChunk(tokens []int, startPos int, s *cudaRunStat
 		if err := s.attention(s.q, s.kCache[li], s.vCache[li], s.attn, m.numHeads, m.numKV, m.headDim, startPos, C, window, m.attnScale, 0); err != nil {
 			return err
 		}
+		if l.attnGateW.ptr != 0 {
+			if err := s.linear(l.attnGateW, s.xn, cudaVector{}, s.q, C); err != nil {
+				return err
+			}
+			if err := s.sigmoid(s.q, m.qDim*C); err != nil {
+				return err
+			}
+			if err := s.mul(s.attn, s.q, m.qDim*C); err != nil {
+				return err
+			}
+		}
 		if err := s.linear(l.oW, s.attn, cudaVector{}, s.xn, C); err != nil {
 			return err
+		}
+		if m.attnOutNorm {
+			if err := s.rmsnorm(s.xn, l.attnOutNorm, s.xn, m.hidden, C, m.postNormEps, m.centeredNorms); err != nil {
+				return err
+			}
 		}
 		if err := s.addScaledInplace(s.x, s.xn, m.residualMultiplier, hC); err != nil {
 			return err
 		}
 
-		if err := s.rmsnorm(s.x, l.postAttnNorm, s.xn, m.hidden, C, m.normEps, false); err != nil {
+		if err := s.rmsnorm(s.x, l.postAttnNorm, s.xn, m.hidden, C, m.normEps, m.centeredNorms); err != nil {
 			return err
+		}
+		if l.isMoE {
+			if err := m.moeForward(s, l, s.xn, C, &s.moe); err != nil {
+				return err
+			}
+			if err := s.addScaledInplace(s.x, s.moe.moeOut, m.residualMultiplier, hC); err != nil {
+				return err
+			}
+			continue
 		}
 		if err := s.linear(l.gateW, s.xn, cudaVector{}, s.gate, C); err != nil {
 			return err
@@ -451,6 +590,11 @@ func (m *cudaDenseModel) forwardChunk(tokens []int, startPos int, s *cudaRunStat
 		}
 		if err := s.linear(l.downW, s.gate, cudaVector{}, s.xn, C); err != nil {
 			return err
+		}
+		if m.ffnOutNorm {
+			if err := s.rmsnorm(s.xn, l.ffnOutNorm, s.xn, m.hidden, C, m.postNormEps, m.centeredNorms); err != nil {
+				return err
+			}
 		}
 		if err := s.addScaledInplace(s.x, s.xn, m.residualMultiplier, hC); err != nil {
 			return err
@@ -493,6 +637,9 @@ func (m *cudaDenseModel) logits(st generationState, out []float32) error {
 		}
 		if m.logitsScaling != 0 && m.logitsScaling != 1 {
 			scaleInPlace(out[:m.vocab], 1/m.logitsScaling)
+		}
+		if m.logitsMultiplier != 0 && m.logitsMultiplier != 1 {
+			scaleInPlace(out[:m.vocab], m.logitsMultiplier)
 		}
 		if m.finalSoftcap > 0 {
 			cap := m.finalSoftcap
@@ -540,7 +687,7 @@ func (m *cudaDenseModel) densePagedInv(item, pos int, longRope []bool) ([]float6
 }
 
 func (m *cudaDenseModel) newPagedCache(pageSize, numBlocks, maxBatch int) (pagedKVCache, error) {
-	return newCUDAPagedCache(m.ctx, pageSize, numBlocks, maxBatch, m.maxPos, m.hidden, m.inter, m.qDim, m.kvDim, len(m.layers), m.vocab, m.ropeDim/2, false)
+	return newCUDAPagedCache(m.ctx, pageSize, numBlocks, maxBatch, m.maxPos, m.hidden, m.scratchInter, m.qDim, m.kvDim, len(m.layers), m.vocab, m.ropeDim/2, false, m.numExperts, m.moeInter, m.topK)
 }
 
 func (m *cudaDenseModel) pagedPrefillChunk() int { return cudaPrefillChunk }
@@ -586,14 +733,24 @@ func (m *cudaDenseModel) forwardPaged(cache pagedKVCache, tokens, positions []in
 		if err := p.embed(m.embed, p.x, m.hidden, C, m.embedScale); err != nil {
 			return err
 		}
+		ex := &cudaRunState{ctx: p.ctx, stream: p.stream}
+		if m.embedNorm {
+			if err := ex.rmsnorm(p.x, cudaVector{}, p.x, m.hidden, C, m.normEps, false); err != nil {
+				return err
+			}
+		}
 		if err := p.prepareRopeDense(m, C, longRope); err != nil {
 			return err
 		}
-		ex := &cudaRunState{ctx: p.ctx, stream: p.stream}
 		hC := m.hidden * C
 		interC := m.inter * C
 		for li := range m.layers {
 			l := &m.layers[li]
+			if m.loops > 1 && !m.skipLoopFinalNorm && li > 0 && li%m.physLayers == 0 {
+				if err := ex.rmsnorm(p.x, m.norm, p.x, m.hidden, C, m.normEps, false); err != nil {
+					return err
+				}
+			}
 			window := 0
 			if l.isSliding {
 				window = l.window
@@ -672,14 +829,18 @@ func (m *cudaDenseModel) forwardPaged(cache pagedKVCache, tokens, positions []in
 				}
 				continue
 			}
-			if err := ex.rmsnorm(p.x, l.inputNorm, p.xn, m.hidden, C, m.normEps, false); err != nil {
+			if err := ex.rmsnorm(p.x, l.inputNorm, p.xn, m.hidden, C, m.normEps, m.centeredNorms); err != nil {
 				return err
 			}
 			if err := ex.linear(l.qW, p.xn, l.qB, p.q, C); err != nil {
 				return err
 			}
 			if m.qkNorm {
-				if err := ex.rmsnormHeads(p.q, l.qNorm, m.numHeads, m.headDim, C, m.normEps, false); err != nil {
+				if m.qkNormFullWidth {
+					if err := ex.rmsnorm(p.q, l.qNorm, p.q, m.qDim, C, m.normEps, false); err != nil {
+						return err
+					}
+				} else if err := ex.rmsnormHeads(p.q, l.qNorm, m.numHeads, m.headDim, C, m.normEps, false); err != nil {
 					return err
 				}
 			}
@@ -692,7 +853,11 @@ func (m *cudaDenseModel) forwardPaged(cache pagedKVCache, tokens, positions []in
 				return err
 			}
 			if m.qkNorm {
-				if err := ex.rmsnormHeads(p.kTmp, l.kNorm, m.numKV, m.headDim, C, m.normEps, false); err != nil {
+				if m.qkNormFullWidth {
+					if err := ex.rmsnorm(p.kTmp, l.kNorm, p.kTmp, m.kvDim, C, m.normEps, false); err != nil {
+						return err
+					}
+				} else if err := ex.rmsnormHeads(p.kTmp, l.kNorm, m.numKV, m.headDim, C, m.normEps, false); err != nil {
 					return err
 				}
 			}
@@ -713,14 +878,39 @@ func (m *cudaDenseModel) forwardPaged(cache pagedKVCache, tokens, positions []in
 			if err := p.pagedAttention(li, p.q, p.attn, m.numHeads, m.numKV, m.headDim, C, window, m.attnScale, 0); err != nil {
 				return err
 			}
+			if l.attnGateW.ptr != 0 {
+				if err := ex.linear(l.attnGateW, p.xn, cudaVector{}, p.q, C); err != nil {
+					return err
+				}
+				if err := ex.sigmoid(p.q, m.qDim*C); err != nil {
+					return err
+				}
+				if err := ex.mul(p.attn, p.q, m.qDim*C); err != nil {
+					return err
+				}
+			}
 			if err := ex.linear(l.oW, p.attn, cudaVector{}, p.xn, C); err != nil {
 				return err
+			}
+			if m.attnOutNorm {
+				if err := ex.rmsnorm(p.xn, l.attnOutNorm, p.xn, m.hidden, C, m.postNormEps, m.centeredNorms); err != nil {
+					return err
+				}
 			}
 			if err := ex.addScaledInplace(p.x, p.xn, m.residualMultiplier, hC); err != nil {
 				return err
 			}
-			if err := ex.rmsnorm(p.x, l.postAttnNorm, p.xn, m.hidden, C, m.normEps, false); err != nil {
+			if err := ex.rmsnorm(p.x, l.postAttnNorm, p.xn, m.hidden, C, m.normEps, m.centeredNorms); err != nil {
 				return err
+			}
+			if l.isMoE {
+				if err := m.moeForward(ex, l, p.xn, C, &p.moe); err != nil {
+					return err
+				}
+				if err := ex.addScaledInplace(p.x, p.moe.moeOut, m.residualMultiplier, hC); err != nil {
+					return err
+				}
+				continue
 			}
 			if err := ex.linear(l.gateW, p.xn, cudaVector{}, p.gate, C); err != nil {
 				return err
@@ -743,6 +933,11 @@ func (m *cudaDenseModel) forwardPaged(cache pagedKVCache, tokens, positions []in
 			}
 			if err := ex.linear(l.downW, p.gate, cudaVector{}, p.xn, C); err != nil {
 				return err
+			}
+			if m.ffnOutNorm {
+				if err := ex.rmsnorm(p.xn, l.ffnOutNorm, p.xn, m.hidden, C, m.postNormEps, m.centeredNorms); err != nil {
+					return err
+				}
 			}
 			if err := ex.addScaledInplace(p.x, p.xn, m.residualMultiplier, hC); err != nil {
 				return err
@@ -776,6 +971,9 @@ func (m *cudaDenseModel) forwardPaged(cache pagedKVCache, tokens, positions []in
 			}
 			if m.logitsScaling != 0 && m.logitsScaling != 1 {
 				scaleInPlace(dst, 1/m.logitsScaling)
+			}
+			if m.logitsMultiplier != 0 && m.logitsMultiplier != 1 {
+				scaleInPlace(dst, m.logitsMultiplier)
 			}
 			if m.finalSoftcap > 0 {
 				cp := m.finalSoftcap

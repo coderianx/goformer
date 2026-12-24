@@ -404,6 +404,15 @@ func (g *ggufFile) getStrings(key string) ([]string, bool) {
 	return s, ok
 }
 
+func (g *ggufFile) getBools(key string) ([]bool, bool) {
+	v, ok := g.meta[key]
+	if !ok {
+		return nil, false
+	}
+	b, ok := v.v.([]bool)
+	return b, ok
+}
+
 func ggufTensorByteSize(dtype weightDType, numel uint64) (uint64, error) {
 	if dtype.quantized() {
 		bs := uint64(dtype.quantBlockSize())

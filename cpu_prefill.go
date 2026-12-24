@@ -14,6 +14,7 @@ type cpuPrefillBuffers struct {
 	q, attn              []float32
 	gate, up             []float32
 	kTmp, vTmp           []float32
+	moe                  moeCPUScratch
 }
 
 func (st *runState) ensurePrefill(hidden, inter, qDim, kvDim int) *cpuPrefillBuffers {

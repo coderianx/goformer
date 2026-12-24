@@ -61,7 +61,7 @@ func TestEngineOptionsAndClose(t *testing.T) {
 }
 
 func TestEngineMatchesGenerateCPU(t *testing.T) {
-	families := []string{"qwen2", "llama", "qwen3", "mistral", "phi3", "gemma2", "gemma3cg", "olmo2", "granite", "smollm3"}
+	families := []string{"qwen2", "llama", "qwen3", "qwen3_moe", "nanbeige", "minimax_m2", "muse_glimmer", "mistral", "phi3", "gemma2", "gemma3cg", "olmo2", "granite", "smollm3"}
 	for _, family := range families {
 		t.Run(family, func(t *testing.T) {
 			dir := writeSyntheticModelDir(t, family, "F32")
@@ -358,7 +358,7 @@ func TestEnginePrefillChunkBoundaries(t *testing.T) {
 
 func TestCUDAEngineContinuousBatching(t *testing.T) {
 	cudaAvailable(t)
-	families := []string{"qwen2", "llama", "qwen3", "mistral", "phi3", "gemma2", "gemma3cg", "olmo2", "granite", "smollm3"}
+	families := []string{"qwen2", "llama", "qwen3", "qwen3_moe", "nanbeige", "minimax_m2", "muse_glimmer", "mistral", "phi3", "gemma2", "gemma3cg", "olmo2", "granite", "smollm3"}
 	for _, family := range families {
 		t.Run(family, func(t *testing.T) {
 			dir := writeSyntheticModelDir(t, family, "BF16")
